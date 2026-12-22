@@ -1,0 +1,23 @@
+CARA MEMBUAT FILE APK SIAP INSTAL LEWAT GITHUB (GRATIS, TANPA ANDROID STUDIO)
+=============================================================================
+
+1. Ekstrak seluruh isi file ZIP ini di laptop atau HP.
+2. Buka https://github.com lalu masuk (atau daftar akun gratis).
+3. Klik tombol "+" di kanan atas -> "New repository", beri nama misalnya:
+   ASM-pemisah-folder-foto
+   Lalu klik "Create repository".
+4. Di halaman repository baru, klik "uploading an existing file".
+5. Seret / pilih SEMUA isi di dalam folder proyek ini (termasuk folder .github,
+   folder app, build.gradle.kts, settings.gradle.kts, dan gradle.properties),
+   lalu klik "Commit changes".
+   Catatan: Pastikan folder ".github/workflows/build-apk.yml" ikut ter-upload!
+6. Buka tab "Actions" di bagian atas repository GitHub Anda.
+7. Workflow "Build ASM Pemisah Folder Foto APK" akan otomatis berjalan (tunggu
+   sekitar 2-3 menit hingga muncul tanda centang hijau).
+8. Klik hasil run yang centang hijau tersebut, gulir ke bawah ke bagian
+   "Artifacts", lalu klik "ASM_pemisah_folder_foto_APK" untuk mengunduh ZIP
+   berisi file:
+   ASM_pemisah_folder_foto.apk
+9. Kirim file .apk ke HP Android Anda, ketuk untuk menginstal (aktifkan
+   "Instal dari sumber tidak dikenal" jika diminta), lalu izinkan akses
+   "Semua file" saat pertama kali membuka aplikasi.
