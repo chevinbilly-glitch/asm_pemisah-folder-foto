@@ -216,8 +216,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun appendLog(msg: String) {
-        tvLog.append("$msg
-")
+        tvLog.append("$msg\n")
     }
 
     private fun showAlert(title: String, msg: String) {
@@ -560,8 +559,7 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             tvStatus.text = "Terjadi error saat memproses."
             appendLog("ERROR: ${e.message}")
-            showAlert("Gagal", "Terjadi error:
-${e.message}")
+            showAlert("Gagal", "Terjadi error:${e.message}")
         } finally {
             btnMulai.isEnabled = true
             btnBatal.isEnabled = false
