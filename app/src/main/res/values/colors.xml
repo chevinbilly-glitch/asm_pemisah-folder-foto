@@ -1,0 +1,22 @@
+<resources>
+    <color name="asm_gold">#FACC15</color>
+    <color name="asm_gold_dark">#B45309</color>
+    <color name="asm_black">#0B0B0D</color>
+
+    <color name="bg_screen">#F4F4F0</color>
+    <color name="bg_header">#141417</color>
+    <color name="bg_card">#FFFFFF</color>
+    <color name="card_stroke">#D4D4CE</color>
+    <color name="bg_input">#FAFAF8</color>
+    <color name="bg_log">#FAFAF8</color>
+
+    <color name="text_primary">#111113</color>
+    <color name="text_secondary">#52525B</color>
+    <color name="text_header_sub">#D4D4D8</color>
+    <color name="text_percent">#B45309</color>
+
+    <color name="btn_sec_bg">#1F1F24</color>
+    <color name="btn_sec_text">#FACC15</color>
+    <color name="btn_danger_bg">#FEE2E2</color>
+    <color name="btn_danger_text">#B91C1C</color>
+</resources>

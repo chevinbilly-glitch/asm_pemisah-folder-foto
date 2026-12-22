@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.ASMPemisahFoto" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/asm_gold</item>
+        <item name="colorOnPrimary">@color/asm_black</item>
+        <item name="android:statusBarColor">@color/bg_header</item>
+        <item name="android:navigationBarColor">@color/bg_screen</item>
+    </style>
+</resources>
