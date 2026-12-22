@@ -158,6 +158,8 @@ class MainActivity : AppCompatActivity() {
             tvStatus.text = "Membatalkan proses..."
         }
 
+        tvLog.text = "Mode Cepat SD Card: baca berurutan (1 thread) + Zero-Copy\n"
+        tvLog.append("Tips: Tutup aplikasi galeri & gunakan card reader USB 3.0 / kartu U3-V30 agar transfer lebih ngebut.\n")
         updatePermissionBanner()
     }
 
@@ -452,6 +454,22 @@ class MainActivity : AppCompatActivity() {
         return Pair(jobs, dirsToCreate.size)
     }
 
+    private fun formatDurasi(totalDetik: Long): String {
+        val menit = totalDetik / 60L
+        val detik = totalDetik % 60L
+        return if (menit > 0L) {
+            "%d menit %02d detik".format(menit, detik)
+        } else {
+            "%d detik".format(detik)
+        }
+    }
+
+    private fun formatDurasiRingkas(totalDetik: Long): String {
+        val menit = totalDetik / 60L
+        val detik = totalDetik % 60L
+        return "%dm %02dd".format(menit, detik)
+    }
+
     private suspend fun prosesWorker(
         asalDir: File,
         tujuanDir: File,
@@ -473,7 +491,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
-            val maxThreads = minOf(6, maxOf(2, Runtime.getRuntime().availableProcessors()))
+            val maxThreads = 1 // Baca berurutan optimal untuk kartu memori (SD Card) -> HP
             val planLogs = mutableListOf<String>()
             val (jobs, totalFolderOutput) = withContext(Dispatchers.IO) {
                 rencanakanPekerjaan(asalDir, tujuanDir, jumlah, perFolder, grupFolder, planLogs)
@@ -481,9 +499,12 @@ class MainActivity : AppCompatActivity() {
 
             progressBar.max = total
             progressBar.progress = 0
-            val modeLabel = if (isCopy) "Zero-Copy Paralel" else "Pindah Instan"
+            val modeLabel = if (isCopy) "Salin Berurutan Zero-Copy (SD Card)" else "Pindah Instan"
             tvStatus.text = "Ditemukan %,d foto (%d thread). Memulai...".format(total, maxThreads)
-            appendLog("Ditemukan %,d foto di %d folder | %s (%d thread).".format(total, jumlahFolderAsal, modeLabel, maxThreads))
+            appendLog("Ditemukan %,d foto di %d folder | %s.".format(total, jumlahFolderAsal, modeLabel))
+            if (isCopy) {
+                appendLog("Tips: Gunakan reader USB 3.0 / kartu U3-V30 & tutup galeri saat menyalin.")
+            }
             for (line in planLogs) {
                 appendLog(line)
             }
@@ -504,13 +525,15 @@ class MainActivity : AppCompatActivity() {
                             val now = System.currentTimeMillis()
                             val prev = lastUiMs.get()
                             if (cur == total || (now - prev >= 150L && lastUiMs.compareAndSet(prev, now))) {
-                                val elapsedSec = maxOf(0.1, (now - startMs) / 1000.0)
-                                val speed = cur / elapsedSec
+                                val elapsedMs = maxOf(100L, now - startMs)
+                                val elapsedSecLong = (now - startMs) / 1000L
+                                val speed = cur / (elapsedMs / 1000.0)
                                 val pct = (cur * 100) / total
+                                val waktuJalan = formatDurasiRingkas(elapsedSecLong)
                                 runOnUiThread {
                                     progressBar.progress = cur
                                     tvPersen.text = "$pct%"
-                                    tvStatus.text = "Menyalin cepat... %,d/%,d (%.1f foto/dtk)".format(cur, total, speed)
+                                    tvStatus.text = "Menyalin... %,d/%,d | %s (%.1f foto/dtk)".format(cur, total, waktuJalan, speed)
                                 }
                             }
                         })
@@ -534,19 +557,22 @@ class MainActivity : AppCompatActivity() {
             }
 
             val curDone = diproses.get()
-            val totalSec = maxOf(0.1, (System.currentTimeMillis() - startMs) / 1000.0)
+            val totalMs = maxOf(100L, System.currentTimeMillis() - startMs)
+            val totalSecLong = totalMs / 1000L
+            val totalSec = totalMs / 1000.0
+            val durasiFinal = formatDurasi(totalSecLong)
             if (cancelRequested.get()) {
                 progressBar.progress = curDone
-                tvStatus.text = "Dibatalkan. %,d/%,d foto sudah diproses.".format(curDone, total)
-                appendLog("Dibatalkan (%,d/%,d foto).".format(curDone, total))
-                showAlert("Dibatalkan", "Proses dibatalkan setelah memproses %,d dari %,d foto.".format(curDone, total))
+                tvStatus.text = "Dibatalkan (%s). %,d/%,d foto selesai.".format(durasiFinal, curDone, total)
+                appendLog("Dibatalkan setelah %s (%,d/%,d foto).".format(durasiFinal, curDone, total))
+                showAlert("Dibatalkan", "Proses dibatalkan setelah %s.\n%,d dari %,d foto sudah selesai diproses.".format(durasiFinal, curDone, total))
             } else {
                 val avgSpeed = total / totalSec
                 progressBar.progress = total
                 tvPersen.text = "100%"
-                tvStatus.text = "Selesai dalam %.1f dtk! (%.1f foto/dtk)".format(totalSec, avgSpeed)
-                appendLog("Selesai dalam %.1f dtk! %,d foto -> %d folder.".format(totalSec, total, totalFolderOutput))
-                showAlert("Selesai", "%,d foto selesai diproses dalam %.1f detik ke %d folder tanpa mengubah nama file.".format(total, totalSec, totalFolderOutput))
+                tvStatus.text = "Selesai dalam %s (%.1f foto/dtk)".format(durasiFinal, avgSpeed)
+                appendLog("Selesai! Waktu total: %s | %,d foto -> %d folder (%.1f foto/dtk).".format(durasiFinal, total, totalFolderOutput, avgSpeed))
+                showAlert("Selesai", "%,d foto selesai diproses ke %d folder tanpa mengubah nama file.\n\nWaktu total: %s\nKecepatan rata-rata: %.1f foto/dtk".format(total, totalFolderOutput, durasiFinal, avgSpeed))
             }
         } catch (e: Exception) {
             tvStatus.text = "Terjadi error saat memproses."
