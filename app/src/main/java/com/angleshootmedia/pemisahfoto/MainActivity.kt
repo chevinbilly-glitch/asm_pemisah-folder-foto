@@ -34,6 +34,11 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 
 class MainActivity : AppCompatActivity() {
@@ -51,8 +56,7 @@ class MainActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var workerJob: Job? = null
-    @Volatile
-    private var cancelRequested = false
+    private val cancelRequested = AtomicBoolean(false)
 
     private lateinit var cardIzin: MaterialCardView
     private lateinit var btnIzin: MaterialButton
@@ -149,7 +153,7 @@ class MainActivity : AppCompatActivity() {
 
         btnMulai.setOnClickListener { mulaiProses() }
         btnBatal.setOnClickListener {
-            cancelRequested = true
+            cancelRequested.set(true)
             btnBatal.isEnabled = false
             tvStatus.text = "Membatalkan proses..."
         }
@@ -164,6 +168,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        cancelRequested.set(true)
         scope.cancel()
     }
 
@@ -259,13 +264,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        cancelRequested = false
+        cancelRequested.set(false)
         tvLog.text = ""
         btnMulai.isEnabled = false
         btnBatal.isEnabled = true
         tvPersen.text = "0%"
         progressBar.progress = 0
-        tvStatus.text = "Memindai seluruh subfolder dan file foto..."
+        tvStatus.text = "Memindai seluruh subfolder dan menyiapkan antrean cepat..."
 
         workerJob = scope.launch {
             prosesWorker(asalDir, tujuanDir, jumlah, isCopy, perFolder)
@@ -273,6 +278,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private data class FolderGroup(val relDir: String, val files: List<File>)
+    private data class FileJob(val src: File, val dst: File)
 
     private fun pindaiSemuaFoto(asalDir: File, tujuanDir: File): List<FolderGroup> {
         val asalAbs = asalDir.canonicalFile
@@ -306,17 +312,18 @@ class MainActivity : AppCompatActivity() {
         return result
     }
 
-    private fun copyOrMove(src: File, dst: File, isCopy: Boolean) {
+    private fun copyOrMoveFast(src: File, dst: File, isCopy: Boolean) {
         if (!isCopy) {
             if (src.renameTo(dst)) return
         }
-        FileInputStream(src).use { input ->
-            FileOutputStream(dst).use { output ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    output.write(buf, 0, read)
+        FileInputStream(src).channel.use { srcCh ->
+            FileOutputStream(dst).channel.use { dstCh ->
+                val totalSize = srcCh.size()
+                var position = 0L
+                while (position < totalSize) {
+                    val transferred = srcCh.transferTo(position, totalSize - position, dstCh)
+                    if (transferred <= 0L) break
+                    position += transferred
                 }
             }
         }
@@ -324,6 +331,125 @@ class MainActivity : AppCompatActivity() {
         if (!isCopy) {
             src.delete()
         }
+    }
+
+    private fun rencanakanPekerjaan(
+        asalDir: File,
+        tujuanDir: File,
+        jumlah: Int,
+        perFolder: Boolean,
+        grupFolder: List<FolderGroup>,
+        logs: MutableList<String>
+    ): Pair<List<FileJob>, Int> {
+        val jobs = ArrayList<FileJob>()
+        val usedDests = HashSet<String>()
+        val dirsToCreate = HashSet<String>()
+
+        fun daftarTujuanLangsung(baseDir: File, namaFile: String): File {
+            val dst = File(baseDir, namaFile)
+            val key = dst.absolutePath.lowercase(Locale.ROOT)
+            if (!usedDests.contains(key) && !dst.exists()) {
+                usedDests.add(key)
+                dirsToCreate.add(baseDir.absolutePath)
+                return dst
+            }
+            var nomor = 2
+            while (true) {
+                val altDir = File(baseDir, "Bagian_%02d".format(nomor))
+                val altFile = File(altDir, namaFile)
+                val altKey = altFile.absolutePath.lowercase(Locale.ROOT)
+                if (!usedDests.contains(altKey) && !altFile.exists()) {
+                    usedDests.add(altKey)
+                    dirsToCreate.add(altDir.absolutePath)
+                    return altFile
+                }
+                nomor++
+            }
+        }
+
+        if (perFolder) {
+            for (grup in grupFolder) {
+                val baseOut = if (grup.relDir.isEmpty()) tujuanDir else File(tujuanDir, grup.relDir)
+                val namaLabel = if (grup.relDir.isEmpty()) asalDir.name else grup.relDir
+
+                if (grup.files.size <= jumlah) {
+                    logs.add("[Langsung] $namaLabel (${grup.files.size} foto <= $jumlah) -> folder bawaan")
+                    for (src in grup.files) {
+                        val dst = daftarTujuanLangsung(baseOut, src.name)
+                        jobs.add(FileJob(src, dst))
+                    }
+                } else {
+                    val est = ceil(grup.files.size.toDouble() / jumlah).toInt()
+                    val lebar = maxOf(2, est.toString().length)
+                    logs.add("[Pecah] $namaLabel (${grup.files.size} foto) -> $est folder Bagian")
+
+                    var nomorBagian = 1
+                    var isiBagian = 0
+                    var pathSub = File(baseOut, "Bagian_%0${lebar}d".format(nomorBagian))
+
+                    for (src in grup.files) {
+                        var dst = File(pathSub, src.name)
+                        var key = dst.absolutePath.lowercase(Locale.ROOT)
+                        if (isiBagian >= jumlah || usedDests.contains(key) || dst.exists()) {
+                            while (true) {
+                                nomorBagian++
+                                pathSub = File(baseOut, "Bagian_%0${lebar}d".format(nomorBagian))
+                                dst = File(pathSub, src.name)
+                                key = dst.absolutePath.lowercase(Locale.ROOT)
+                                if (!usedDests.contains(key) && !dst.exists()) break
+                            }
+                            isiBagian = 0
+                        }
+                        usedDests.add(key)
+                        dirsToCreate.add(pathSub.absolutePath)
+                        jobs.add(FileJob(src, dst))
+                        isiBagian++
+                    }
+                }
+            }
+        } else {
+            val semuaFoto = grupFolder.flatMap { it.files }
+            val total = semuaFoto.size
+            if (total <= jumlah) {
+                logs.add("[Langsung] Total $total foto <= $jumlah -> folder tujuan")
+                for (src in semuaFoto) {
+                    val dst = daftarTujuanLangsung(tujuanDir, src.name)
+                    jobs.add(FileJob(src, dst))
+                }
+            } else {
+                val est = ceil(total.toDouble() / jumlah).toInt()
+                val lebar = maxOf(2, est.toString().length)
+                logs.add("[Gabung] Total $total foto -> dibagi ke ~$est folder Bagian")
+
+                var nomorBagian = 1
+                var isiBagian = 0
+                var pathSub = File(tujuanDir, "Bagian_%0${lebar}d".format(nomorBagian))
+
+                for (src in semuaFoto) {
+                    var dst = File(pathSub, src.name)
+                    var key = dst.absolutePath.lowercase(Locale.ROOT)
+                    if (isiBagian >= jumlah || usedDests.contains(key) || dst.exists()) {
+                        while (true) {
+                            nomorBagian++
+                            pathSub = File(tujuanDir, "Bagian_%0${lebar}d".format(nomorBagian))
+                            dst = File(pathSub, src.name)
+                            key = dst.absolutePath.lowercase(Locale.ROOT)
+                            if (!usedDests.contains(key) && !dst.exists()) break
+                        }
+                        isiBagian = 0
+                    }
+                    usedDests.add(key)
+                    dirsToCreate.add(pathSub.absolutePath)
+                    jobs.add(FileJob(src, dst))
+                    isiBagian++
+                }
+            }
+        }
+
+        for (d in dirsToCreate) {
+            File(d).mkdirs()
+        }
+        return Pair(jobs, dirsToCreate.size)
     }
 
     private suspend fun prosesWorker(
@@ -347,219 +473,85 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
+            val maxThreads = minOf(6, maxOf(2, Runtime.getRuntime().availableProcessors()))
+            val planLogs = mutableListOf<String>()
+            val (jobs, totalFolderOutput) = withContext(Dispatchers.IO) {
+                rencanakanPekerjaan(asalDir, tujuanDir, jumlah, perFolder, grupFolder, planLogs)
+            }
+
             progressBar.max = total
             progressBar.progress = 0
-            tvStatus.text = "Ditemukan %,d foto di %d folder. Memulai...".format(total, jumlahFolderAsal)
-            appendLog("Ditemukan %,d foto di %d folder (batas: %,d/folder).".format(total, jumlahFolderAsal, jumlah))
+            val modeLabel = if (isCopy) "Zero-Copy Paralel" else "Pindah Instan"
+            tvStatus.text = "Ditemukan %,d foto (%d thread). Memulai...".format(total, maxThreads)
+            appendLog("Ditemukan %,d foto di %d folder | %s (%d thread).".format(total, jumlahFolderAsal, modeLabel, maxThreads))
+            for (line in planLogs) {
+                appendLog(line)
+            }
 
-            var diproses = 0
-            var totalFolderOutput = 0
-            var dibatalkan = false
+            val diproses = AtomicInteger(0)
+            val lastUiMs = AtomicLong(0L)
+            val startMs = System.currentTimeMillis()
 
             withContext(Dispatchers.IO) {
-                if (perFolder) {
-                    for (grup in grupFolder) {
-                        if (cancelRequested) {
-                            dibatalkan = true
+                val pool = Executors.newFixedThreadPool(maxThreads)
+                val futures = ArrayList<Future<*>>(jobs.size)
+                try {
+                    for (job in jobs) {
+                        futures.add(pool.submit {
+                            if (cancelRequested.get()) return@submit
+                            copyOrMoveFast(job.src, job.dst, isCopy)
+                            val cur = diproses.incrementAndGet()
+                            val now = System.currentTimeMillis()
+                            val prev = lastUiMs.get()
+                            if (cur == total || (now - prev >= 150L && lastUiMs.compareAndSet(prev, now))) {
+                                val elapsedSec = maxOf(0.1, (now - startMs) / 1000.0)
+                                val speed = cur / elapsedSec
+                                val pct = (cur * 100) / total
+                                runOnUiThread {
+                                    progressBar.progress = cur
+                                    tvPersen.text = "$pct%"
+                                    tvStatus.text = "Menyalin cepat... %,d/%,d (%.1f foto/dtk)".format(cur, total, speed)
+                                }
+                            }
+                        })
+                    }
+                    for (f in futures) {
+                        if (cancelRequested.get()) {
+                            for (pending in futures) {
+                                pending.cancel(false)
+                            }
                             break
                         }
-
-                        val baseOut = if (grup.relDir.isEmpty()) tujuanDir else File(tujuanDir, grup.relDir)
-                        val namaLabel = if (grup.relDir.isEmpty()) asalDir.name else grup.relDir
-
-                        if (grup.files.size <= jumlah) {
-                            baseOut.mkdirs()
-                            totalFolderOutput++
-                            withContext(Dispatchers.Main) {
-                                appendLog("[Langsung] $namaLabel (${grup.files.size} foto <= $jumlah) -> folder bawaan")
-                            }
-
-                            for (src in grup.files) {
-                                if (cancelRequested) {
-                                    dibatalkan = true
-                                    break
-                                }
-                                var dst = File(baseOut, src.name)
-                                if (dst.exists()) {
-                                    var altNum = 2
-                                    while (true) {
-                                        val altDir = File(baseOut, "Bagian_%02d".format(altNum))
-                                        val altFile = File(altDir, src.name)
-                                        if (!altFile.exists()) {
-                                            altDir.mkdirs()
-                                            dst = altFile
-                                            break
-                                        }
-                                        altNum++
-                                    }
-                                }
-                                copyOrMove(src, dst, isCopy)
-                                diproses++
-                                if (diproses % 30 == 0 || diproses == total) {
-                                    val cur = diproses
-                                    val pct = (cur * 100) / total
-                                    withContext(Dispatchers.Main) {
-                                        progressBar.progress = cur
-                                        tvPersen.text = "$pct%"
-                                        tvStatus.text = "Memproses $namaLabel... (%,d/%,d)".format(cur, total)
-                                    }
-                                }
-                            }
-                            if (dibatalkan) break
-                            continue
-                        }
-
-                        val est = ceil(grup.files.size.toDouble() / jumlah).toInt()
-                        val lebar = maxOf(2, est.toString().length)
-                        withContext(Dispatchers.Main) {
-                            appendLog("[Pecah] $namaLabel (${grup.files.size} foto) -> $est folder Bagian")
-                        }
-
-                        var nomorBagian = 1
-                        var isiBagian = 0
-                        var namaSub = "Bagian_%0${lebar}d".format(nomorBagian)
-                        var pathSub = File(baseOut, namaSub)
-                        pathSub.mkdirs()
-                        totalFolderOutput++
-
-                        for (src in grup.files) {
-                            if (cancelRequested) {
-                                dibatalkan = true
-                                break
-                            }
-                            var dst = File(pathSub, src.name)
-                            if (isiBagian >= jumlah || dst.exists()) {
-                                while (true) {
-                                    nomorBagian++
-                                    namaSub = "Bagian_%0${lebar}d".format(nomorBagian)
-                                    pathSub = File(baseOut, namaSub)
-                                    dst = File(pathSub, src.name)
-                                    if (!dst.exists()) break
-                                }
-                                pathSub.mkdirs()
-                                isiBagian = 0
-                                totalFolderOutput++
-                            }
-                            copyOrMove(src, dst, isCopy)
-                            isiBagian++
-                            diproses++
-                            if (diproses % 30 == 0 || diproses == total) {
-                                val cur = diproses
-                                val pct = (cur * 100) / total
-                                val lbl = if (grup.relDir.isEmpty()) namaSub else "${grup.relDir}/$namaSub"
-                                withContext(Dispatchers.Main) {
-                                    progressBar.progress = cur
-                                    tvPersen.text = "$pct%"
-                                    tvStatus.text = "Memproses $lbl... (%,d/%,d)".format(cur, total)
-                                }
-                            }
-                        }
-                        if (dibatalkan) break
-                    }
-                } else {
-                    val semuaFoto = grupFolder.flatMap { it.files }
-                    if (total <= jumlah) {
-                        tujuanDir.mkdirs()
-                        totalFolderOutput = 1
-                        withContext(Dispatchers.Main) {
-                            appendLog("[Langsung] Total $total foto <= $jumlah -> simpan di folder tujuan")
-                        }
-                        for (src in semuaFoto) {
-                            if (cancelRequested) {
-                                dibatalkan = true
-                                break
-                            }
-                            var dst = File(tujuanDir, src.name)
-                            if (dst.exists()) {
-                                var altNum = 2
-                                while (true) {
-                                    val altDir = File(tujuanDir, "Bagian_%02d".format(altNum))
-                                    val altFile = File(altDir, src.name)
-                                    if (!altFile.exists()) {
-                                        altDir.mkdirs()
-                                        dst = altFile
-                                        break
-                                    }
-                                    altNum++
-                                }
-                            }
-                            copyOrMove(src, dst, isCopy)
-                            diproses++
-                            if (diproses % 30 == 0 || diproses == total) {
-                                val cur = diproses
-                                val pct = (cur * 100) / total
-                                withContext(Dispatchers.Main) {
-                                    progressBar.progress = cur
-                                    tvPersen.text = "$pct%"
-                                    tvStatus.text = "Memproses ${tujuanDir.name}... (%,d/%,d)".format(cur, total)
-                                }
-                            }
-                        }
-                    } else {
-                        val est = ceil(total.toDouble() / jumlah).toInt()
-                        val lebar = maxOf(2, est.toString().length)
-                        withContext(Dispatchers.Main) {
-                            appendLog("[Gabung] Total $total foto -> dibagi ke ~$est folder Bagian")
-                        }
-                        var nomorBagian = 1
-                        var isiBagian = 0
-                        var namaSub = "Bagian_%0${lebar}d".format(nomorBagian)
-                        var pathSub = File(tujuanDir, namaSub)
-                        pathSub.mkdirs()
-                        totalFolderOutput = 1
-
-                        for (src in semuaFoto) {
-                            if (cancelRequested) {
-                                dibatalkan = true
-                                break
-                            }
-                            var dst = File(pathSub, src.name)
-                            if (isiBagian >= jumlah || dst.exists()) {
-                                while (true) {
-                                    nomorBagian++
-                                    namaSub = "Bagian_%0${lebar}d".format(nomorBagian)
-                                    pathSub = File(tujuanDir, namaSub)
-                                    dst = File(pathSub, src.name)
-                                    if (!dst.exists()) break
-                                }
-                                pathSub.mkdirs()
-                                isiBagian = 0
-                                totalFolderOutput++
-                            }
-                            copyOrMove(src, dst, isCopy)
-                            isiBagian++
-                            diproses++
-                            if (diproses % 30 == 0 || diproses == total) {
-                                val cur = diproses
-                                val pct = (cur * 100) / total
-                                val sub = namaSub
-                                withContext(Dispatchers.Main) {
-                                    progressBar.progress = cur
-                                    tvPersen.text = "$pct%"
-                                    tvStatus.text = "Memproses $sub... (%,d/%,d)".format(cur, total)
-                                }
-                            }
+                        try {
+                            f.get()
+                        } catch (_: Exception) {
+                            if (!cancelRequested.get()) throw RuntimeException("Gagal memproses salah satu file.")
                         }
                     }
+                } finally {
+                    pool.shutdownNow()
                 }
             }
 
-            if (dibatalkan) {
-                progressBar.progress = diproses
-                tvStatus.text = "Dibatalkan. %,d/%,d foto sudah diproses.".format(diproses, total)
-                appendLog("Dibatalkan (%,d/%,d foto).".format(diproses, total))
-                showAlert("Dibatalkan", "Proses dibatalkan setelah memproses %,d dari %,d foto.".format(diproses, total))
+            val curDone = diproses.get()
+            val totalSec = maxOf(0.1, (System.currentTimeMillis() - startMs) / 1000.0)
+            if (cancelRequested.get()) {
+                progressBar.progress = curDone
+                tvStatus.text = "Dibatalkan. %,d/%,d foto sudah diproses.".format(curDone, total)
+                appendLog("Dibatalkan (%,d/%,d foto).".format(curDone, total))
+                showAlert("Dibatalkan", "Proses dibatalkan setelah memproses %,d dari %,d foto.".format(curDone, total))
             } else {
+                val avgSpeed = total / totalSec
                 progressBar.progress = total
                 tvPersen.text = "100%"
-                tvStatus.text = "Selesai! %,d foto dari %d folder selesai diproses.".format(total, jumlahFolderAsal)
-                appendLog("Selesai! %,d foto -> %d folder output.".format(total, totalFolderOutput))
-                showAlert("Selesai", "%,d foto dari %d folder asal berhasil diproses ke %d folder tanpa mengubah nama file.".format(total, jumlahFolderAsal, totalFolderOutput))
+                tvStatus.text = "Selesai dalam %.1f dtk! (%.1f foto/dtk)".format(totalSec, avgSpeed)
+                appendLog("Selesai dalam %.1f dtk! %,d foto -> %d folder.".format(totalSec, total, totalFolderOutput))
+                showAlert("Selesai", "%,d foto selesai diproses dalam %.1f detik ke %d folder tanpa mengubah nama file.".format(total, totalSec, totalFolderOutput))
             }
         } catch (e: Exception) {
             tvStatus.text = "Terjadi error saat memproses."
             appendLog("ERROR: ${e.message}")
-            showAlert("Gagal", "Terjadi error:${e.message}")
+            showAlert("Gagal", "Terjadi error:\n${e.message}")
         } finally {
             btnMulai.isEnabled = true
             btnBatal.isEnabled = false
