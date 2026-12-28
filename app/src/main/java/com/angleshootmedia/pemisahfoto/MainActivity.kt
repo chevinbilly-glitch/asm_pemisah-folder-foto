@@ -41,6 +41,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.CoroutineScope
@@ -236,6 +239,19 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(nav)
         setContentView(root)
+
+        WindowCompat.getInsetsController(window, root)?.apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            header.setPadding(dp(14), dp(10) + bars.top, dp(14), dp(10))
+            nav.setPadding(dp(4), dp(6), dp(4), dp(8) + bars.bottom)
+            v.setPadding(bars.left, 0, bars.right, 0)
+            insets
+        }
+        ViewCompat.requestApplyInsets(root)
 
         val openTab = intent?.getIntExtra("open_tab", 0) ?: 0
         switchTab(openTab)
