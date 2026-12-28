@@ -152,35 +152,39 @@ class PointCurveView(context: Context) : View(context) {
     private val pPt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#D4A72C"); style = Paint.Style.FILL }
     private val pPtStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 3f }
 
+    private val pad = 18f
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
+        val iw = (width - pad * 2f).coerceAtLeast(1f)
+        val ih = (height - pad * 2f).coerceAtLeast(1f)
         canvas.drawColor(Color.parseColor("#181820"))
-        for (i in 1..3) {
-            canvas.drawLine(w * i / 4f, 0f, w * i / 4f, h, pGrid)
-            canvas.drawLine(0f, h * i / 4f, w, h * i / 4f, pGrid)
+        for (i in 0..4) {
+            canvas.drawLine(pad + iw * i / 4f, pad, pad + iw * i / 4f, pad + ih, pGrid)
+            canvas.drawLine(pad, pad + ih * i / 4f, pad + iw, pad + ih * i / 4f, pGrid)
         }
-        canvas.drawLine(0f, h, w, 0f, pDiag)
+        canvas.drawLine(pad, pad + ih, pad + iw, pad, pDiag)
         val sorted = points.sortedBy { it.x }
         val path = Path()
         for (i in sorted.indices) {
-            val sx = sorted[i].x * w
-            val sy = (1f - sorted[i].y) * h
+            val sx = pad + sorted[i].x * iw
+            val sy = pad + (1f - sorted[i].y) * ih
             if (i == 0) path.moveTo(sx, sy) else path.lineTo(sx, sy)
         }
         canvas.drawPath(path, pLine)
         for (pt in sorted) {
-            val sx = pt.x * w
-            val sy = (1f - pt.y) * h
-            canvas.drawCircle(sx, sy, 12f, pPt)
-            canvas.drawCircle(sx, sy, 12f, pPtStroke)
+            val sx = pad + pt.x * iw
+            val sy = pad + (1f - pt.y) * ih
+            canvas.drawCircle(sx, sy, 11f, pPt)
+            canvas.drawCircle(sx, sy, 11f, pPtStroke)
         }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val nx = (event.x / width.coerceAtLeast(1)).coerceIn(0f, 1f)
-        val ny = (1f - event.y / height.coerceAtLeast(1)).coerceIn(0f, 1f)
+        val iw = (width - pad * 2f).coerceAtLeast(1f)
+        val ih = (height - pad * 2f).coerceAtLeast(1f)
+        val nx = ((event.x - pad) / iw).coerceIn(0f, 1f)
+        val ny = (1f - (event.y - pad) / ih).coerceIn(0f, 1f)
         when (event.action) {
             MotionEvent.ACTION_DOWN -> {
                 var best = -1

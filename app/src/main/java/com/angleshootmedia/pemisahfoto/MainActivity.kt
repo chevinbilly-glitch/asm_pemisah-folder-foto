@@ -80,6 +80,8 @@ class MainActivity : AppCompatActivity() {
     private val prefs by lazy { getSharedPreferences("as_media_prefs", Context.MODE_PRIVATE) }
 
     private lateinit var pageContainer: FrameLayout
+    private var mainHeaderView: View? = null
+    private var mainNavBarView: View? = null
     private val pages = Array<View?>(5) { null }
     private val navBtns = Array<TextView?>(5) { null }
     private var activeTab = 0
@@ -113,7 +115,30 @@ class MainActivity : AppCompatActivity() {
     private var igGridLayout: GridLayout? = null
     private var igSelectedIdx = -1
 
-    // --- 04 EDITOR STATE ---
+    // --- 04 EDITOR (LIGHTROOM MOBILE STYLE) STATE ---
+    private val edLibrary = mutableListOf<Uri>()
+    private val edEditedSet = mutableSetOf<Uri>()
+    private val edDeletedSet = mutableSetOf<Uri>()
+    private var edAlbumFilter = 0 // 0=Semua, 1=Editan, 2=BlmEdit, 3=Dihapus, 4=SangatBlur, 5=Standar, 6=Ketat
+    private val edBlurScores = mutableMapOf<Uri, Double>()
+    private val edPhotoParams = mutableMapOf<Uri, EditParams>()
+    private var edHslActive = 0
+    private var edCurveChannel = 0 // 0=RGB, 1=R, 2=G, 3=B
+    private var edSideBySide = false
+    private var ivEdBeforeSide: ImageView? = null
+    private var edSideWrap: LinearLayout? = null
+    private val edCustomPresets = mutableListOf<Pair<String, EditParams>>()
+    private var edInDetailMode = false
+    private var edActiveTool = -1 // -1=hidden, 0=Preset, 1=Cahaya, 2=Warna, 3=Detail, 4=Putar/WM
+    private var edGalleryWrap: View? = null
+    private var edDetailWrap: View? = null
+    private var edGridLayout: GridLayout? = null
+    private var tvEdAlbumBtn: TextView? = null
+    private var tvEdAlbumCount: TextView? = null
+    private var edToolDrawer: ScrollView? = null
+    private val edToolPanels = Array<View?>(6) { null }
+    private val edToolDots = Array<View?>(6) { null }
+    private val edToolLabels = Array<TextView?>(6) { null }
     private var edUri: Uri? = null
     private var edOrigPreview: Bitmap? = null
     private var edEditPreview: Bitmap? = null
@@ -121,7 +146,6 @@ class MainActivity : AppCompatActivity() {
     private val edParams = EditParams()
     private var edIsJpgMode = true
     private var ivEdPreview: ZoomImageView? = null
-    private var tvEdExifBrief: TextView? = null
     private var curveView: PointCurveView? = null
     private var cgMidWheel: ColorWheelView? = null
     private var cgShdWheel: ColorWheelView? = null
@@ -156,8 +180,15 @@ class MainActivity : AppCompatActivity() {
             refreshIgGrid()
         }
     }
-    private val pickEditorPhoto = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) loadEditorPhoto(uri)
+    private val pickEditorPhoto = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isNotEmpty()) {
+            for (u in uris) {
+                if (!edLibrary.contains(u)) edLibrary.add(0, u)
+                edDeletedSet.remove(u)
+            }
+            refreshEdGallery()
+            if (edLibrary.size == uris.size && uris.size == 1) openEdDetail(uris[0])
+        }
     }
     private val reqNotifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -199,6 +230,7 @@ class MainActivity : AppCompatActivity() {
         }
         header.addView(titleTv)
         header.addView(badgeTv)
+        mainHeaderView = header
         root.addView(header)
 
         // Page container
@@ -237,6 +269,7 @@ class MainActivity : AppCompatActivity() {
             navBtns[i] = btn
             nav.addView(btn)
         }
+        mainNavBarView = nav
         root.addView(nav)
         setContentView(root)
 
@@ -248,6 +281,7 @@ class MainActivity : AppCompatActivity() {
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             header.setPadding(dp(14), dp(10) + bars.top, dp(14), dp(10))
             nav.setPadding(dp(4), dp(6), dp(4), dp(8) + bars.bottom)
+            edDetailWrap?.setPadding(0, bars.top, 0, bars.bottom)
             v.setPadding(bars.left, 0, bars.right, 0)
             insets
         }
@@ -266,6 +300,13 @@ class MainActivity : AppCompatActivity() {
             navBtns[i]?.background = if (active) roundBg(Color.parseColor("#2A2312"), 10f, gold, 1) else null
         }
         if (idx == 1) refreshBookingUi()
+        if (idx != 3) {
+            mainHeaderView?.visibility = View.VISIBLE
+            mainNavBarView?.visibility = View.VISIBLE
+        } else if (edInDetailMode) {
+            mainHeaderView?.visibility = View.GONE
+            mainNavBarView?.visibility = View.GONE
+        }
         if (idx == 4) refreshPerfInfo()
     }
 
@@ -723,38 +764,211 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== 04 EDITOR FOTO ====================
+    // ==================== 04 EDITOR FOTO (FULL WINDOWS PARITY + LIGHTROOM MOBILE) ====================
     private fun buildEditorPage(): View {
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bgDark) }
+        val container = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#0B0B0F")) }
 
-        // Top preview area
-        val topBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(6), dp(8), dp(4)) }
-        topBar.addView(makeSmallBtn("PILIH FOTO") { pickEditorPhoto.launch("image/*") }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
-        topBar.addView(makeSmallBtn("ASLI/EDIT") {
+        // ---------- VIEW A: LIGHTROOM 3-COLUMN GALLERY + BLUR SCANNER + BATCH ----------
+        val galRoot = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        val galCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+
+        val galBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#111116"))
+            setPadding(dp(14), dp(10), dp(12), dp(8))
+        }
+        tvEdAlbumBtn = TextView(this).apply {
+            text = "Semua foto  ▾"
+            setTextColor(textPri)
+            textSize = 15.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener { showEdAlbumDialog() }
+        }
+        tvEdAlbumCount = TextView(this).apply {
+            text = "0 foto"
+            setTextColor(textMuted)
+            textSize = 11.5f
+            setPadding(dp(10), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val bGalClear = TextView(this).apply {
+            text = "BERSIHKAN"
+            setTextColor(textMuted)
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), dp(6), dp(6), dp(6))
+            setOnClickListener {
+                edLibrary.clear(); edEditedSet.clear(); edDeletedSet.clear(); edBlurScores.clear(); edPhotoParams.clear()
+                refreshEdGallery()
+            }
+        }
+        galBar.addView(tvEdAlbumBtn)
+        galBar.addView(tvEdAlbumCount)
+        galBar.addView(bGalClear)
+        galCol.addView(galBar)
+
+        // Windows-parity quick gallery action strip
+        val galStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#14141C"))
+            setPadding(dp(8), dp(4), dp(8), dp(6))
+        }
+        galStrip.addView(makeSmallBtn("SCAN BLUR") { scanGalleryBlur() }, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(4) })
+        galStrip.addView(makeSmallBtn("PULIHKAN") { restoreEdGallery() }, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(4) })
+        galStrip.addView(makeSmallBtn("TEMPEL SEMUA") { applyTemplateToAllGallery() }, LinearLayout.LayoutParams(0, dp(32), 1.15f).apply { rightMargin = dp(4) })
+        galStrip.addView(makeSmallBtn("EXPORT ALL") { exportAllGalleryBatch() }, LinearLayout.LayoutParams(0, dp(32), 1.05f))
+        galCol.addView(galStrip)
+
+        val galScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        edGridLayout = GridLayout(this).apply {
+            columnCount = 3
+            setPadding(dp(1), dp(2), dp(1), dp(82))
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        galScroll.addView(edGridLayout)
+        galCol.addView(galScroll)
+        galRoot.addView(galCol)
+
+        val fabImport = TextView(this).apply {
+            text = "+  Import Foto"
+            setTextColor(Color.parseColor("#101014"))
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = roundBg(gold, 26f, gold, 1)
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                setMargins(0, 0, dp(16), dp(18))
+            }
+            setOnClickListener { pickEditorPhoto.launch("image/*") }
+        }
+        galRoot.addView(fabImport)
+
+        // ---------- VIEW B: FULLSCREEN LIGHTROOM EDITOR ----------
+        val detRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#08080B"))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+
+        val detTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#0E0E13"))
+            setPadding(dp(4), dp(8), dp(8), dp(8))
+        }
+        val bBack = makeTopIconBtn("←") { closeEdDetail() }
+        val spacer = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
+        val bSplitBA = makeTopIconBtn("B|A") {
+            edSideBySide = !edSideBySide
+            updateEdPreviewMode()
+        }
+        val bCompare = makeTopIconBtn("ASLI/EDIT") {
+            if (edSideBySide) { edSideBySide = false; updateEdPreviewMode() }
             edShowBefore = !edShowBefore
             ivEdPreview?.setImageBitmap(if (edShowBefore) edOrigPreview else edEditPreview)
-        }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
-        topBar.addView(makeSmallBtn("INFO EXIF") { showEditorExifDialog() }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
-        topBar.addView(makeSmallBtn("SIMPAN") { saveEditedFullRes() }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        root.addView(topBar)
+        }
+        val bInfo = makeTopIconBtn("INFO") { showEditorExifDialog() }
+        val bDel = makeTopIconBtn("HAPUS") {
+            val u = edUri ?: return@makeTopIconBtn
+            edDeletedSet.add(u)
+            toast("Foto dipindah ke Dihapus")
+            closeEdDetail()
+        }
+        val bSave = TextView(this).apply {
+            text = "SIMPAN"
+            setTextColor(Color.parseColor("#101014"))
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundBg(gold, 14f, gold, 1)
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) }
+            setOnClickListener { saveEditedFullRes() }
+        }
+        detTop.addView(bBack)
+        detTop.addView(spacer)
+        detTop.addView(bSplitBA)
+        detTop.addView(bCompare)
+        detTop.addView(bInfo)
+        detTop.addView(bDel)
+        detTop.addView(bSave)
+        detRoot.addView(detTop)
 
+        // Single preview OR Side-by-Side BEFORE | AFTER container
+        val previewBox = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#08080B"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
         ivEdPreview = ZoomImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        edSideWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        ivEdBeforeSide = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.parseColor("#0A0A0E"))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(260))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
         }
-        root.addView(ivEdPreview)
-        tvEdExifBrief = makeInfoLine("Pilih foto untuk mulai edit (cubit layar untuk zoom hingga 10x)").apply {
-            setPadding(dp(12), dp(2), dp(12), dp(2))
+        val divider = View(this).apply {
+            setBackgroundColor(gold)
+            layoutParams = LinearLayout.LayoutParams(dp(2), ViewGroup.LayoutParams.MATCH_PARENT)
         }
-        root.addView(tvEdExifBrief)
+        val rightSideHost = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+        edSideWrap!!.addView(ivEdBeforeSide)
+        edSideWrap!!.addView(divider)
+        edSideWrap!!.addView(rightSideHost)
+        previewBox.addView(ivEdPreview)
+        previewBox.addView(edSideWrap)
+        detRoot.addView(previewBox)
 
-        // Controls scroll
-        val sv = ScrollView(this).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(4), dp(12), dp(16)) }
+        // Collapsible bottom drawer (shows only selected tool)
+        edToolDrawer = ScrollView(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#13131A"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(255))
+        }
+        val drawerInner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(8), dp(14), dp(14))
+        }
 
-        // Preset Mode + 38 Presets
-        val pCard = makeCard()
-        pCard.addView(sectionTitle("PRESET LR PRO (38 PRESET — JPG & RAW)"))
+        // Tool 0: Auto (Quick Enhance + B&W + HDR)
+        val p0Auto = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        p0Auto.addView(sectionTitle("AUTO & EFEK CEPAT"))
+        p0Auto.addView(makeBtn("AUTO ENHANCE (NATURAL)", true) {
+            PresetCatalog.applyPreset(1, edIsJpgMode, edParams)
+            syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview()
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply { bottomMargin = dp(6) })
+        val qRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        qRow.addView(makeSmallBtn("B&W CEPAT") {
+            edParams.bwMode = !edParams.bwMode
+            if (edParams.bwMode) edParams.saturation = -100 else edParams.saturation = 0
+            syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview()
+        }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        qRow.addView(makeSmallBtn("HDR POP") {
+            edParams.highlights = -35; edParams.shadows = 42; edParams.clarity = 22; edParams.dehaze = 12; edParams.vibrance = 16
+            syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview()
+        }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        p0Auto.addView(qRow)
+        edToolPanels[0] = p0Auto; drawerInner.addView(p0Auto)
+
+        // Tool 1: Preset (38 + Custom Saver + Mode JPG/RAW)
+        val p1Preset = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         val spMode = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, arrayOf("Mode: JPG (Halus & Natural)", "Mode: RAW (Full Latitude)"))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -762,101 +976,492 @@ class MainActivity : AppCompatActivity() {
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
         }
-        val spPreset = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, PresetCatalog.NAMES)
+        val presetNamesAll = mutableListOf<String>().apply {
+            addAll(PresetCatalog.NAMES)
+            edCustomPresets.forEach { add("* ${it.first}") }
         }
-        val bApply = makeBtn("TERAPKAN PRESET", true) {
-            PresetCatalog.applyPreset(spPreset.selectedItemPosition, edIsJpgMode, edParams)
-            syncSlidersFromParams()
-            scheduleEditorPreview()
+        val presetAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, presetNamesAll)
+        val spPreset = Spinner(this).apply { adapter = presetAdapter }
+        val prBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        prBtnRow.addView(makeBtn("TERAPKAN", true) {
+            val idx = spPreset.selectedItemPosition
+            if (idx < PresetCatalog.NAMES.size) PresetCatalog.applyPreset(idx, edIsJpgMode, edParams)
+            else {
+                val ci = idx - PresetCatalog.NAMES.size
+                if (ci in edCustomPresets.indices) {
+                    val copy = edCustomPresets[ci].second.deepCopy()
+                    copy.watermarkText = edParams.watermarkText
+                    copy.rotationDeg = edParams.rotationDeg
+                    applyParamsInto(copy, edParams)
+                }
+            }
+            syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview()
+        }, LinearLayout.LayoutParams(0, dp(40), 2f).apply { rightMargin = dp(4) })
+        prBtnRow.addView(makeBtn("+ SIMPAN", false) {
+            val etPName = makeInput("Nama preset kustom", InputType.TYPE_CLASS_TEXT)
+            AlertDialog.Builder(this)
+                .setTitle("Simpan Preset Kustom")
+                .setView(etPName)
+                .setPositiveButton("SIMPAN") { _, _ ->
+                    val nm = etPName.text.toString().trim().ifEmpty { "Preset ${edCustomPresets.size + 1}" }
+                    edCustomPresets.add(nm to edParams.deepCopy())
+                    presetNamesAll.add("* $nm")
+                    presetAdapter.notifyDataSetChanged()
+                    spPreset.setSelection(presetNamesAll.lastIndex)
+                    toast("Preset '$nm' tersimpan!")
+                }
+                .setNegativeButton("BATAL", null).show()
+        }, LinearLayout.LayoutParams(0, dp(40), 1f))
+        p1Preset.addView(sectionTitle("PRESET LR PRO (${PresetCatalog.NAMES.size}+ PRESET — JPG & RAW)"))
+        p1Preset.addView(spMode); p1Preset.addView(spPreset); p1Preset.addView(prBtnRow)
+        edToolPanels[1] = p1Preset; drawerInner.addView(p1Preset)
+
+        // Tool 2: Cahaya + Point Curve (RGB | R | G | B) + Refine Saturation
+        val p2Light = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        p2Light.addView(sectionTitle("CAHAYA"))
+        p2Light.addView(makeEdSlider("Exposure", "exp", -100, 100) { edParams.exposure = it; markCurrentEdited() })
+        p2Light.addView(makeEdSlider("Contrast", "con", -100, 100) { edParams.contrast = it; markCurrentEdited() })
+        p2Light.addView(makeEdSlider("Highlights", "hi", -100, 100) { edParams.highlights = it; markCurrentEdited() })
+        p2Light.addView(makeEdSlider("Shadows", "sh", -100, 100) { edParams.shadows = it; markCurrentEdited() })
+        p2Light.addView(makeEdSlider("Whites", "wh", -100, 100) { edParams.whites = it; markCurrentEdited() })
+        p2Light.addView(makeEdSlider("Blacks", "bl", -100, 100) { edParams.blacks = it; markCurrentEdited() })
+        p2Light.addView(sectionTitle("POINT CURVE & REFINE SATURATION"))
+        val chRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val chNames = arrayOf("RGB", "R", "G", "B")
+        for (ci in 0..3) {
+            val idx = ci
+            chRow.addView(makeSmallBtn(chNames[ci]) {
+                edCurveChannel = idx
+                curveView?.points = getActiveCurveList().toMutableList()
+                curveView?.invalidate()
+            }, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = if (ci < 3) dp(4) else 0 })
         }
-        pCard.addView(spMode); pCard.addView(spPreset)
-        pCard.addView(bApply, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply { topMargin = dp(6) })
-        col.addView(pCard)
-
-        // Sliders card
-        val sCard = makeCard()
-        sCard.addView(sectionTitle("CAHAYA, WARNA & DETAIL"))
-        sCard.addView(makeEdSlider("Exposure", "exp", -100, 100) { edParams.exposure = it })
-        sCard.addView(makeEdSlider("Contrast", "con", -100, 100) { edParams.contrast = it })
-        sCard.addView(makeEdSlider("Highlights", "hi", -100, 100) { edParams.highlights = it })
-        sCard.addView(makeEdSlider("Shadows", "sh", -100, 100) { edParams.shadows = it })
-        sCard.addView(makeEdSlider("Whites", "wh", -100, 100) { edParams.whites = it })
-        sCard.addView(makeEdSlider("Blacks", "bl", -100, 100) { edParams.blacks = it })
-        sCard.addView(makeEdSlider("Temperature", "tmp", -100, 100) { edParams.temp = it })
-        sCard.addView(makeEdSlider("Tint", "tnt", -100, 100) { edParams.tint = it })
-        sCard.addView(makeEdSlider("Vibrance", "vib", -100, 100) { edParams.vibrance = it })
-        sCard.addView(makeEdSlider("Saturation", "sat", -100, 100) { edParams.saturation = it })
-        sCard.addView(makeEdSlider("Vignette", "vig", -100, 100) { edParams.vignette = it })
-        sCard.addView(makeEdSlider("Grain", "grn", 0, 100) { edParams.grain = it })
-        sCard.addView(makeEdSlider("Sharpness", "shp", 0, 100) { edParams.sharpness = it })
-        col.addView(sCard)
-
-        // Point Curve Card
-        val cCard = makeCard()
-        cCard.addView(sectionTitle("POINT CURVE & REFINE SATURATION"))
+        p2Light.addView(chRow)
         curveView = PointCurveView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(160))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(160)).apply { topMargin = dp(4) }
             onCurveChanged = {
-                edParams.curvePoints = points.toMutableList()
+                setActiveCurveList(points.toMutableList())
+                markCurrentEdited()
                 scheduleEditorPreview()
             }
         }
-        cCard.addView(curveView)
-        cCard.addView(makeEdSlider("Refine Saturation", "rsat", 0, 100) { edParams.curveRefineSat = it }.also {
+        p2Light.addView(curveView)
+        p2Light.addView(makeEdSlider("Refine Saturation", "rsat", 0, 100) { edParams.curveRefineSat = it }.also {
             edSliders["rsat"]?.progress = 100
         })
-        cCard.addView(makeSmallBtn("RESET CURVE") {
-            edParams.curvePoints = mutableListOf(android.graphics.PointF(0f, 0f), android.graphics.PointF(1f, 1f))
-            curveView?.points = edParams.curvePoints.toMutableList()
+        p2Light.addView(makeSmallBtn("RESET CURVE CHANNEL") {
+            setActiveCurveList(mutableListOf(android.graphics.PointF(0f, 0f), android.graphics.PointF(1f, 1f)))
+            curveView?.points = getActiveCurveList().toMutableList()
             curveView?.invalidate()
             scheduleEditorPreview()
         })
-        col.addView(cCard)
+        edToolPanels[2] = p2Light; drawerInner.addView(p2Light)
 
-        // Color Grading Card
-        val cgCard = makeCard()
-        cgCard.addView(sectionTitle("COLOR GRADING (3-WAY WHEELS)"))
+        // Tool 3: Warna + 8-Channel HSL Color Mixer + 3-Way Color Grading (with Lum & Balance)
+        val p3Color = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        p3Color.addView(sectionTitle("WARNA"))
+        p3Color.addView(makeEdSlider("Temperature", "tmp", -100, 100) { edParams.temp = it; markCurrentEdited() })
+        p3Color.addView(makeEdSlider("Tint", "tnt", -100, 100) { edParams.tint = it; markCurrentEdited() })
+        p3Color.addView(makeEdSlider("Vibrance", "vib", -100, 100) { edParams.vibrance = it; markCurrentEdited() })
+        p3Color.addView(makeEdSlider("Saturation", "sat", -100, 100) { edParams.saturation = it; markCurrentEdited() })
+
+        p3Color.addView(sectionTitle("PENCAMPUR WARNA (HSL 8 WARNA)"))
+        val spHsl = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, PresetCatalog.HSL_NAMES)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    edHslActive = pos
+                    edSliders["hslH"]?.progress = edParams.hslHue[pos] + 100
+                    edSliders["hslS"]?.progress = edParams.hslSat[pos] + 100
+                    edSliders["hslL"]?.progress = edParams.hslLum[pos] + 100
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        p3Color.addView(spHsl)
+        p3Color.addView(makeEdSlider("HSL Hue", "hslH", -100, 100) { edParams.hslHue[edHslActive] = it; markCurrentEdited() })
+        p3Color.addView(makeEdSlider("HSL Saturation", "hslS", -100, 100) { edParams.hslSat[edHslActive] = it; markCurrentEdited() })
+        p3Color.addView(makeEdSlider("HSL Luminance", "hslL", -100, 100) { edParams.hslLum[edHslActive] = it; markCurrentEdited() })
+
+        p3Color.addView(sectionTitle("COLOR GRADING (3-WAY + LUM & BALANCE)"))
         val cgRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        cgMidWheel = ColorWheelView(this).apply {
-            onWheelChanged = { h, s -> edParams.cgMidHue = h; edParams.cgMidSat = s; scheduleEditorPreview() }
-        }
-        cgShdWheel = ColorWheelView(this).apply {
-            onWheelChanged = { h, s -> edParams.cgShdHue = h; edParams.cgShdSat = s; scheduleEditorPreview() }
-        }
-        cgHiWheel = ColorWheelView(this).apply {
-            onWheelChanged = { h, s -> edParams.cgHiHue = h; edParams.cgHiSat = s; scheduleEditorPreview() }
-        }
-        cgRow.addView(cgMidWheel, LinearLayout.LayoutParams(0, dp(96), 1f))
-        cgRow.addView(cgShdWheel, LinearLayout.LayoutParams(0, dp(96), 1f))
-        cgRow.addView(cgHiWheel, LinearLayout.LayoutParams(0, dp(96), 1f))
-        cgCard.addView(cgRow)
-        cgCard.addView(makeInfoLine("Midtones  •  Shadows  •  Highlights"))
-        col.addView(cgCard)
+        cgMidWheel = ColorWheelView(this).apply { onWheelChanged = { h, s -> edParams.cgMidHue = h; edParams.cgMidSat = s; markCurrentEdited(); scheduleEditorPreview() } }
+        cgShdWheel = ColorWheelView(this).apply { onWheelChanged = { h, s -> edParams.cgShdHue = h; edParams.cgShdSat = s; markCurrentEdited(); scheduleEditorPreview() } }
+        cgHiWheel = ColorWheelView(this).apply { onWheelChanged = { h, s -> edParams.cgHiHue = h; edParams.cgHiSat = s; markCurrentEdited(); scheduleEditorPreview() } }
+        cgRow.addView(wrapWheelWithLabel(cgMidWheel!!, "Midtones"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        cgRow.addView(wrapWheelWithLabel(cgShdWheel!!, "Shadows"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        cgRow.addView(wrapWheelWithLabel(cgHiWheel!!, "Highlights"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        p3Color.addView(cgRow)
+        p3Color.addView(makeEdSlider("Lum Midtones", "cgML", -100, 100) { edParams.cgMidLum = it; markCurrentEdited() })
+        p3Color.addView(makeEdSlider("Lum Shadows", "cgSL", -100, 100) { edParams.cgShdLum = it; markCurrentEdited() })
+        p3Color.addView(makeEdSlider("Lum Highlights", "cgHL", -100, 100) { edParams.cgHiLum = it; markCurrentEdited() })
+        p3Color.addView(makeEdSlider("Balance", "cgBal", -100, 100) { edParams.cgBalance = it; markCurrentEdited() })
+        edToolPanels[3] = p3Color; drawerInner.addView(p3Color)
 
-        // Watermark & Rotate
-        val wmCard = makeCard()
-        wmCard.addView(sectionTitle("WATERMARK & PUTAR"))
+        // Tool 4: Detail & Efek (Clarity, Dehaze, Sharpness, NR Luma, NR Color, Grain, Vignette)
+        val p4Det = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        p4Det.addView(sectionTitle("DETAIL, NOISE REDUCTION & EFEK"))
+        p4Det.addView(makeEdSlider("Clarity", "clr", -100, 100) { edParams.clarity = it; markCurrentEdited() })
+        p4Det.addView(makeEdSlider("Dehaze", "dhz", -100, 100) { edParams.dehaze = it; markCurrentEdited() })
+        p4Det.addView(makeEdSlider("Sharpness", "shp", 0, 100) { edParams.sharpness = it; markCurrentEdited() })
+        p4Det.addView(makeEdSlider("Noise Reduction (Luma)", "nrL", 0, 100) { edParams.nrLuma = it; markCurrentEdited() })
+        p4Det.addView(makeEdSlider("Noise Reduction (Color)", "nrC", 0, 100) { edParams.nrColor = it; markCurrentEdited() })
+        p4Det.addView(makeEdSlider("Grain", "grn", 0, 100) { edParams.grain = it; markCurrentEdited() })
+        p4Det.addView(makeEdSlider("Vignette", "vig", -100, 100) { edParams.vignette = it; markCurrentEdited() })
+        edToolPanels[4] = p4Det; drawerInner.addView(p4Det)
+
+        // Tool 5: Putar, Watermark, Tempel Semua & Reset
+        val p5Putar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        p5Putar.addView(sectionTitle("WATERMARK, PUTAR & BATCH"))
         val etWm = makeInput("Teks watermark (contoh: @angleshoot.media)", InputType.TYPE_CLASS_TEXT)
-        wmCard.addView(etWm)
+        p5Putar.addView(etWm)
         val wmRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        wmRow.addView(makeSmallBtn("TERAPKAN WM") { edParams.watermarkText = etWm.text.toString(); scheduleEditorPreview() }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
-        wmRow.addView(makeSmallBtn("PUTAR 90°") { edParams.rotationDeg = (edParams.rotationDeg + 90f) % 360f; scheduleEditorPreview() }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
-        wmRow.addView(makeSmallBtn("RESET ALL") { edParams.reset(); syncSlidersFromParams(); scheduleEditorPreview() }, LinearLayout.LayoutParams(0, dp(36), 1f))
-        wmCard.addView(wmRow)
-        col.addView(wmCard)
+        wmRow.addView(makeSmallBtn("TERAPKAN WM") { edParams.watermarkText = etWm.text.toString(); scheduleEditorPreview() }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        wmRow.addView(makeSmallBtn("PUTAR 90°") { edParams.rotationDeg = (edParams.rotationDeg + 90f) % 360f; scheduleEditorPreview() }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        wmRow.addView(makeSmallBtn("RESET ALL") { edParams.reset(); syncSlidersFromParams(); scheduleEditorPreview() }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        p5Putar.addView(wmRow)
+        p5Putar.addView(makeBtn("TEMPEL EDIT KE SEMUA FOTO", true) { applyTemplateToAllGallery() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply { topMargin = dp(8) })
+        edToolPanels[5] = p5Putar; drawerInner.addView(p5Putar)
 
-        sv.addView(col)
-        root.addView(sv)
-        return root
+        edToolDrawer!!.addView(drawerInner)
+        detRoot.addView(edToolDrawer)
+
+        // Floating rounded 6-icon Lightroom-style toolbar
+        val pillWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#08080B"))
+            setPadding(dp(10), dp(8), dp(10), dp(12))
+        }
+        val toolPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = roundBg(Color.parseColor("#1B1B22"), 18f, Color.parseColor("#2E2E3A"), 1)
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val toolNames = arrayOf("Auto", "Preset", "Cahaya", "Warna", "Detail", "Putar")
+        val toolIcons = arrayOf("✧", "✦", "☀", "◑", "△", "↻")
+        for (i in 0..5) {
+            val ti = i
+            val btnBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setPadding(0, dp(4), 0, dp(2))
+                setOnClickListener { toggleEdTool(ti) }
+            }
+            val ic = TextView(this).apply { text = toolIcons[i]; textSize = 15.5f; setTextColor(textPri); gravity = Gravity.CENTER }
+            val lb = TextView(this).apply { text = toolNames[i]; textSize = 9.5f; setTextColor(textMuted); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER }
+            val dot = View(this).apply {
+                background = roundBg(gold, 4f, gold, 0); visibility = View.INVISIBLE
+                layoutParams = LinearLayout.LayoutParams(dp(5), dp(5)).apply { topMargin = dp(3) }
+            }
+            edToolLabels[i] = lb; edToolDots[i] = dot
+            btnBox.addView(ic); btnBox.addView(lb); btnBox.addView(dot)
+            toolPill.addView(btnBox)
+        }
+        pillWrap.addView(toolPill)
+        detRoot.addView(pillWrap)
+
+        edGalleryWrap = galRoot
+        edDetailWrap = detRoot
+        container.addView(galRoot)
+        container.addView(detRoot)
+        refreshEdGallery()
+        return container
+    }
+
+    private fun getActiveCurveList(): MutableList<android.graphics.PointF> = when (edCurveChannel) {
+        1 -> edParams.curveR
+        2 -> edParams.curveG
+        3 -> edParams.curveB
+        else -> edParams.curvePoints
+    }
+
+    private fun setActiveCurveList(pts: MutableList<android.graphics.PointF>) {
+        when (edCurveChannel) {
+            1 -> edParams.curveR = pts
+            2 -> edParams.curveG = pts
+            3 -> edParams.curveB = pts
+            else -> edParams.curvePoints = pts
+        }
+    }
+
+    private fun applyParamsInto(src: EditParams, dst: EditParams) {
+        dst.exposure = src.exposure; dst.contrast = src.contrast; dst.highlights = src.highlights; dst.shadows = src.shadows
+        dst.whites = src.whites; dst.blacks = src.blacks; dst.temp = src.temp; dst.tint = src.tint
+        dst.vibrance = src.vibrance; dst.saturation = src.saturation; dst.clarity = src.clarity; dst.dehaze = src.dehaze
+        dst.vignette = src.vignette; dst.grain = src.grain; dst.sharpness = src.sharpness
+        dst.nrLuma = src.nrLuma; dst.nrColor = src.nrColor; dst.bwMode = src.bwMode
+        for (i in 0..7) { dst.hslHue[i] = src.hslHue[i]; dst.hslSat[i] = src.hslSat[i]; dst.hslLum[i] = src.hslLum[i] }
+        dst.curvePoints = src.curvePoints.map { android.graphics.PointF(it.x, it.y) }.toMutableList()
+        dst.curveR = src.curveR.map { android.graphics.PointF(it.x, it.y) }.toMutableList()
+        dst.curveG = src.curveG.map { android.graphics.PointF(it.x, it.y) }.toMutableList()
+        dst.curveB = src.curveB.map { android.graphics.PointF(it.x, it.y) }.toMutableList()
+        dst.curveRefineSat = src.curveRefineSat
+        dst.cgMidHue = src.cgMidHue; dst.cgMidSat = src.cgMidSat; dst.cgMidLum = src.cgMidLum
+        dst.cgShdHue = src.cgShdHue; dst.cgShdSat = src.cgShdSat; dst.cgShdLum = src.cgShdLum
+        dst.cgHiHue = src.cgHiHue; dst.cgHiSat = src.cgHiSat; dst.cgHiLum = src.cgHiLum
+        dst.cgBlending = src.cgBlending; dst.cgBalance = src.cgBalance
+        dst.rotationDeg = src.rotationDeg; dst.watermarkText = src.watermarkText
+    }
+
+    private fun markCurrentEdited() {
+        edUri?.let {
+            edEditedSet.add(it)
+            edPhotoParams[it] = edParams.deepCopy()
+        }
+    }
+
+    private fun updateEdPreviewMode() {
+        val side = edSideWrap ?: return
+        val single = ivEdPreview ?: return
+        if (edSideBySide) {
+            side.visibility = View.VISIBLE
+            ivEdBeforeSide?.setImageBitmap(edOrigPreview)
+            val rightHost = side.getChildAt(2) as FrameLayout
+            (single.parent as? ViewGroup)?.removeView(single)
+            rightHost.addView(single, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            single.setImageBitmap(edEditPreview)
+        } else {
+            side.visibility = View.GONE
+            val rootBox = side.parent as FrameLayout
+            (single.parent as? ViewGroup)?.removeView(single)
+            rootBox.addView(single, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            single.setImageBitmap(if (edShowBefore) edOrigPreview else edEditPreview)
+        }
+    }
+
+    private fun scanGalleryBlur() {
+        if (edLibrary.isEmpty()) { toast("Import foto dulu."); return }
+        toast("Memindai ketajaman ${edLibrary.size} foto...")
+        uiScope.launch {
+            withContext(Dispatchers.IO) {
+                for (u in edLibrary) {
+                    if (edDeletedSet.contains(u)) continue
+                    val bmp = decodeScaled(u, 360) ?: continue
+                    val sc = PhotoEngine.computeBlurScore(bmp)
+                    bmp.recycle()
+                    edBlurScores[u] = sc
+                }
+            }
+            val sangat = edBlurScores.values.count { it < 35.0 }
+            val std = edBlurScores.values.count { it in 35.0..74.99 }
+            val ketat = edBlurScores.values.count { it in 75.0..129.99 }
+            toast("Scan selesai! Sangat Blur: $sangat • Standar: $std • Ketat: $ketat")
+            refreshEdGallery()
+        }
+    }
+
+    private fun restoreEdGallery() {
+        var count = 0
+        if (edAlbumFilter == 3) {
+            count = edDeletedSet.size; edDeletedSet.clear()
+        } else {
+            for (u in edLibrary) {
+                val sc = edBlurScores[u] ?: 999.0
+                if ((edAlbumFilter == 4 && sc < 35.0) || (edAlbumFilter == 5 && sc in 35.0..74.99) || (edAlbumFilter == 6 && sc in 75.0..129.99) || (edAlbumFilter == 0 && sc < 130.0)) {
+                    edBlurScores[u] = 999.0; count++
+                }
+            }
+        }
+        edAlbumFilter = 0
+        refreshEdGallery()
+        toast("Dipulihkan: $count foto kembali ke Semua foto.")
+    }
+
+    private fun applyTemplateToAllGallery() {
+        if (edLibrary.isEmpty()) { toast("Belum ada foto di galeri."); return }
+        val tpl = edParams.deepCopy()
+        for (u in edLibrary) {
+            if (!edDeletedSet.contains(u)) {
+                edPhotoParams[u] = tpl.deepCopy()
+                edEditedSet.add(u)
+            }
+        }
+        refreshEdGallery()
+        toast("Edit diterapkan ke semua ${edEditedSet.size} foto!")
+    }
+
+    private fun exportAllGalleryBatch() {
+        val list = edLibrary.filter { !edDeletedSet.contains(it) && edEditedSet.contains(it) }
+        if (list.isEmpty()) { toast("Belum ada foto yang diedit untuk diekspor."); return }
+        toast("Mengekspor ${list.size} foto ke Pictures/AS_Media...")
+        uiScope.launch {
+            var okCnt = 0
+            withContext(Dispatchers.IO) {
+                for (u in list) {
+                    try {
+                        val full = decodeScaled(u, 4096) ?: continue
+                        val p = edPhotoParams[u] ?: edParams
+                        val outBmp = PhotoEngine.applyEdits(full, p)
+                        val cv = ContentValues().apply {
+                            put(MediaStore.Images.Media.DISPLAY_NAME, "AS_Media_${System.currentTimeMillis()}_${okCnt}.jpg")
+                            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/AS_Media")
+                            }
+                        }
+                        val target = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+                        if (target != null) {
+                            contentResolver.openOutputStream(target)?.use { outBmp.compress(Bitmap.CompressFormat.JPEG, 93, it) }
+                            okCnt++
+                        }
+                        full.recycle(); outBmp.recycle()
+                    } catch (_: Exception) {}
+                }
+            }
+            toast("Batch export selesai! $okCnt / ${list.size} foto tersimpan.")
+        }
+    }
+
+    private fun wrapWheelWithLabel(wheel: ColorWheelView, label: String): View {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        wheel.layoutParams = LinearLayout.LayoutParams(dp(92), dp(92))
+        val tv = TextView(this).apply {
+            text = label; setTextColor(textMuted); textSize = 10.5f; gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        box.addView(wheel); box.addView(tv)
+        return box
+    }
+
+    private fun makeTopIconBtn(txt: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = txt; setTextColor(textPri)
+        textSize = if (txt == "←") 18f else 10f
+        typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+        setPadding(dp(7), dp(6), dp(7), dp(6))
+        setOnClickListener { onClick() }
+    }
+
+    private fun toggleEdTool(idx: Int) {
+        if (edActiveTool == idx) {
+            edActiveTool = -1
+            edToolDrawer?.visibility = View.GONE
+        } else {
+            edActiveTool = idx
+            edToolDrawer?.visibility = View.VISIBLE
+            edToolDrawer?.scrollTo(0, 0)
+        }
+        for (i in 0..5) {
+            val active = (i == edActiveTool)
+            edToolPanels[i]?.visibility = if (active) View.VISIBLE else View.GONE
+            edToolDots[i]?.visibility = if (active) View.VISIBLE else View.INVISIBLE
+            edToolLabels[i]?.setTextColor(if (active) gold else textMuted)
+        }
+    }
+
+    private fun openEdDetail(uri: Uri) {
+        edInDetailMode = true
+        edSideBySide = false
+        edGalleryWrap?.visibility = View.GONE
+        edDetailWrap?.visibility = View.VISIBLE
+        mainHeaderView?.visibility = View.GONE
+        mainNavBarView?.visibility = View.GONE
+        val saved = edPhotoParams[uri]
+        if (saved != null) applyParamsInto(saved, edParams) else edParams.reset()
+        syncSlidersFromParams()
+        loadEditorPhoto(uri)
+    }
+
+    private fun closeEdDetail() {
+        edInDetailMode = false
+        edActiveTool = -1
+        edToolDrawer?.visibility = View.GONE
+        edDetailWrap?.visibility = View.GONE
+        edGalleryWrap?.visibility = View.VISIBLE
+        mainHeaderView?.visibility = View.VISIBLE
+        mainNavBarView?.visibility = View.VISIBLE
+        refreshEdGallery()
+    }
+
+    private fun showEdAlbumDialog() {
+        val active = edLibrary.filter { !edDeletedSet.contains(it) }
+        val items = arrayOf(
+            "Semua foto   (${active.size})",
+            "Editan Anda   (${active.count { edEditedSet.contains(it) }})",
+            "Tidak diedit   (${active.count { !edEditedSet.contains(it) }})",
+            "Dihapus   (${edDeletedSet.size})",
+            "Sangat Blur <35   (${active.count { (edBlurScores[it] ?: 999.0) < 35.0 }})",
+            "Standar 35–74   (${active.count { (edBlurScores[it] ?: 999.0) in 35.0..74.99 }})",
+            "Ketat 75–129   (${active.count { (edBlurScores[it] ?: 999.0) in 75.0..129.99 }})"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Album AS_Media")
+            .setItems(items) { _, which ->
+                edAlbumFilter = which
+                refreshEdGallery()
+            }
+            .show()
+    }
+
+    private fun refreshEdGallery() {
+        val grid = edGridLayout ?: return
+        grid.removeAllViews()
+        val albumNames = arrayOf("Semua foto  ▾", "Editan Anda  ▾", "Tidak diedit  ▾", "Dihapus  ▾", "Sangat Blur  ▾", "Standar  ▾", "Ketat  ▾")
+        tvEdAlbumBtn?.text = albumNames[edAlbumFilter]
+
+        val list = when (edAlbumFilter) {
+            1 -> edLibrary.filter { !edDeletedSet.contains(it) && edEditedSet.contains(it) }
+            2 -> edLibrary.filter { !edDeletedSet.contains(it) && !edEditedSet.contains(it) }
+            3 -> edLibrary.filter { edDeletedSet.contains(it) }
+            4 -> edLibrary.filter { !edDeletedSet.contains(it) && (edBlurScores[it] ?: 999.0) < 35.0 }
+            5 -> edLibrary.filter { !edDeletedSet.contains(it) && (edBlurScores[it] ?: 999.0) in 35.0..74.99 }
+            6 -> edLibrary.filter { !edDeletedSet.contains(it) && (edBlurScores[it] ?: 999.0) in 75.0..129.99 }
+            else -> edLibrary.filter { !edDeletedSet.contains(it) }
+        }
+        tvEdAlbumCount?.text = "${list.size} foto"
+
+        if (list.isEmpty()) {
+            val emptyTv = TextView(this).apply {
+                text = if (edAlbumFilter >= 3) "Tidak ada foto di album ini." else "Belum ada foto.\nKetuk tombol '+ Import Foto' di kanan bawah."
+                setTextColor(textMuted); textSize = 13f; gravity = Gravity.CENTER
+                setPadding(dp(20), dp(80), dp(20), dp(20))
+                layoutParams = GridLayout.LayoutParams().apply {
+                    width = resources.displayMetrics.widthPixels - dp(4)
+                    columnSpec = GridLayout.spec(0, 3)
+                }
+            }
+            grid.addView(emptyTv)
+            return
+        }
+
+        val cell = (resources.displayMetrics.widthPixels - dp(14)) / 3
+        for (u in list) {
+            val wrap = FrameLayout(this).apply {
+                layoutParams = GridLayout.LayoutParams().apply {
+                    width = cell; height = cell
+                    setMargins(dp(1), dp(1), dp(1), dp(1))
+                }
+                setBackgroundColor(Color.parseColor("#181820"))
+                setOnClickListener { openEdDetail(u) }
+            }
+            val iv = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            }
+            wrap.addView(iv)
+            if (edEditedSet.contains(u)) {
+                val badge = TextView(this).apply {
+                    text = "✎"; setTextColor(Color.parseColor("#101014")); textSize = 9.5f; gravity = Gravity.CENTER
+                    background = roundBg(gold, 10f, gold, 0)
+                    layoutParams = FrameLayout.LayoutParams(dp(18), dp(18)).apply { gravity = Gravity.BOTTOM or Gravity.END; setMargins(0, 0, dp(5), dp(5)) }
+                }
+                wrap.addView(badge)
+            }
+            grid.addView(wrap)
+            uiScope.launch {
+                val thumb = withContext(Dispatchers.IO) { decodeScaled(u, 320) }
+                if (thumb != null) iv.setImageBitmap(thumb)
+            }
+        }
     }
 
     private fun makeEdSlider(label: String, key: String, minV: Int, maxV: Int, onChange: (Int) -> Unit): View {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(2), 0, dp(4)) }
         val tv = TextView(this).apply { text = "$label: 0"; setTextColor(textMuted); textSize = 11f }
         val sb = SeekBar(this).apply {
-            max = maxV - minV
-            progress = -minV
+            max = maxV - minV; progress = -minV
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
                     val v = p + minV
@@ -883,11 +1488,22 @@ class MainActivity : AppCompatActivity() {
         edSliders["tnt"]?.progress = edParams.tint + 100
         edSliders["vib"]?.progress = edParams.vibrance + 100
         edSliders["sat"]?.progress = edParams.saturation + 100
+        edSliders["clr"]?.progress = edParams.clarity + 100
+        edSliders["dhz"]?.progress = edParams.dehaze + 100
         edSliders["vig"]?.progress = edParams.vignette + 100
         edSliders["grn"]?.progress = edParams.grain
         edSliders["shp"]?.progress = edParams.sharpness
+        edSliders["nrL"]?.progress = edParams.nrLuma
+        edSliders["nrC"]?.progress = edParams.nrColor
+        edSliders["hslH"]?.progress = edParams.hslHue[edHslActive] + 100
+        edSliders["hslS"]?.progress = edParams.hslSat[edHslActive] + 100
+        edSliders["hslL"]?.progress = edParams.hslLum[edHslActive] + 100
         edSliders["rsat"]?.progress = edParams.curveRefineSat
-        curveView?.points = edParams.curvePoints.toMutableList(); curveView?.invalidate()
+        edSliders["cgML"]?.progress = edParams.cgMidLum + 100
+        edSliders["cgSL"]?.progress = edParams.cgShdLum + 100
+        edSliders["cgHL"]?.progress = edParams.cgHiLum + 100
+        edSliders["cgBal"]?.progress = edParams.cgBalance + 100
+        curveView?.points = getActiveCurveList().toMutableList(); curveView?.invalidate()
         cgMidWheel?.apply { hueDeg = edParams.cgMidHue; satPct = edParams.cgMidSat; invalidate() }
         cgShdWheel?.apply { hueDeg = edParams.cgShdHue; satPct = edParams.cgShdSat; invalidate() }
         cgHiWheel?.apply { hueDeg = edParams.cgHiHue; satPct = edParams.cgHiSat; invalidate() }
@@ -901,8 +1517,8 @@ class MainActivity : AppCompatActivity() {
             edOrigPreview = bmp
             edEditPreview = bmp
             edShowBefore = false
+            ivEdBeforeSide?.setImageBitmap(bmp)
             ivEdPreview?.setImageBitmap(bmp)
-            tvEdExifBrief?.text = "Foto dimuat (${bmp.width}x${bmp.height} preview) — siap edit."
             scheduleEditorPreview()
         }
     }
