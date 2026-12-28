@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -29,6 +30,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -51,6 +53,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -129,19 +132,24 @@ class MainActivity : AppCompatActivity() {
     private var edSideWrap: LinearLayout? = null
     private val edCustomPresets = mutableListOf<Pair<String, EditParams>>()
     private var edInDetailMode = false
-    private var edActiveTool = -1 // -1=hidden, 0=Preset, 1=Cahaya, 2=Warna, 3=Detail, 4=Putar/WM
+    private var edActiveTool = -1 // -1=hidden, 0=Auto, 1=Preset, 2=Cahaya, 3=Warna, 4=Detail, 5=Mask, 6=Remove, 7=Putar/WM
     private var edGalleryWrap: View? = null
     private var edDetailWrap: View? = null
     private var edGridLayout: GridLayout? = null
     private var tvEdAlbumBtn: TextView? = null
     private var tvEdAlbumCount: TextView? = null
     private var edToolDrawer: ScrollView? = null
-    private val edToolPanels = Array<View?>(6) { null }
-    private val edToolDots = Array<View?>(6) { null }
-    private val edToolLabels = Array<TextView?>(6) { null }
+    private val edToolPanels = Array<View?>(8) { null }
+    private val edToolDots = Array<View?>(8) { null }
+    private val edToolLabels = Array<TextView?>(8) { null }
     private var edUri: Uri? = null
     private var edOrigPreview: Bitmap? = null
+    private var edDragPreview: Bitmap? = null
     private var edEditPreview: Bitmap? = null
+    private var edMaskView: MaskPaintView? = null
+    private var edMaskExp = 0
+    private var edMaskWarm = 0
+    private var edBrushSize = 56f
     private var edShowBefore = false
     private val edParams = EditParams()
     private var edIsJpgMode = true
@@ -182,12 +190,29 @@ class MainActivity : AppCompatActivity() {
     }
     private val pickEditorPhoto = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isNotEmpty()) {
-            for (u in uris) {
-                if (!edLibrary.contains(u)) edLibrary.add(0, u)
-                edDeletedSet.remove(u)
+            toast("Mengimpor ${uris.size} foto secara permanen...")
+            uiScope.launch {
+                val imported = withContext(Dispatchers.IO) {
+                    val out = mutableListOf<Uri>()
+                    for (u in uris) {
+                        val saved = EditorStore.importToPersistentUri(this@MainActivity, u)
+                        if (saved != null) out.add(saved)
+                    }
+                    out
+                }
+                if (imported.isEmpty()) {
+                    toast("Gagal mengimpor foto.")
+                    return@launch
+                }
+                for (u in imported) {
+                    if (!edLibrary.contains(u)) edLibrary.add(0, u)
+                    edDeletedSet.remove(u)
+                }
+                saveEdState()
+                refreshEdGallery()
+                toast("${imported.size} foto tersimpan permanen di AS_Media!")
+                if (edLibrary.size == imported.size && imported.size == 1) openEdDetail(imported[0])
             }
-            refreshEdGallery()
-            if (edLibrary.size == uris.size && uris.size == 1) openEdDetail(uris[0])
         }
     }
     private val reqNotifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -201,6 +226,12 @@ class MainActivity : AppCompatActivity() {
         }
         BookingAlarmReceiver.ensureChannel(this)
         bookings = BookingStore.load(this)
+        val loadedEd = EditorStore.loadState(this)
+        edLibrary.clear(); edLibrary.addAll(loadedEd.library)
+        edEditedSet.clear(); edEditedSet.addAll(loadedEd.edited)
+        edDeletedSet.clear(); edDeletedSet.addAll(loadedEd.deleted)
+        edBlurScores.clear(); edBlurScores.putAll(loadedEd.blurScores)
+        edPhotoParams.clear(); edPhotoParams.putAll(loadedEd.paramsMap)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -805,6 +836,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(8), dp(6), dp(6), dp(6))
             setOnClickListener {
                 edLibrary.clear(); edEditedSet.clear(); edDeletedSet.clear(); edBlurScores.clear(); edPhotoParams.clear()
+                saveEdState()
                 refreshEdGallery()
             }
         }
@@ -932,8 +964,13 @@ class MainActivity : AppCompatActivity() {
         edSideWrap!!.addView(ivEdBeforeSide)
         edSideWrap!!.addView(divider)
         edSideWrap!!.addView(rightSideHost)
+        edMaskView = MaskPaintView(this).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
         previewBox.addView(ivEdPreview)
         previewBox.addView(edSideWrap)
+        previewBox.addView(edMaskView)
         detRoot.addView(previewBox)
 
         // Collapsible bottom drawer (shows only selected tool)
@@ -1110,44 +1147,123 @@ class MainActivity : AppCompatActivity() {
         p4Det.addView(makeEdSlider("Vignette", "vig", -100, 100) { edParams.vignette = it; markCurrentEdited() })
         edToolPanels[4] = p4Det; drawerInner.addView(p4Det)
 
-        // Tool 5: Putar, Watermark, Tempel Semua & Reset
-        val p5Putar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        p5Putar.addView(sectionTitle("WATERMARK, PUTAR & BATCH"))
+        // Tool 5: Masking Selektif (Kuas Jari)
+        val p5Mask = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        p5Mask.addView(sectionTitle("MASKING SELEKTIF (SAPU JARI DI FOTO)"))
+        val tvBrushM = TextView(this).apply { text = "Ukuran Kuas: 56 px"; setTextColor(textMuted); textSize = 11f }
+        val sbBrushM = SeekBar(this).apply {
+            max = 122; progress = 38
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    edBrushSize = (p + 18).toFloat()
+                    tvBrushM.text = "Ukuran Kuas: ${edBrushSize.toInt()} px"
+                    edMaskView?.brushSizePx = edBrushSize
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        p5Mask.addView(tvBrushM); p5Mask.addView(sbBrushM)
+        val mBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, dp(6)) }
+        mBtnRow.addView(makeSmallBtn("KUAS") { edMaskView?.eraseMode = false; toast("Mode Kuas Mask aktif") }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
+        mBtnRow.addView(makeSmallBtn("HAPUS") { edMaskView?.eraseMode = true; toast("Mode Penghapus Mask aktif") }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
+        mBtnRow.addView(makeSmallBtn("UNDO") { edMaskView?.undo() }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
+        mBtnRow.addView(makeSmallBtn("RESET") { edMaskView?.clearAll() }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        p5Mask.addView(mBtnRow)
+        val tvMaskExp = TextView(this).apply { text = "Eksposur Mask: 0"; setTextColor(textMuted); textSize = 11f }
+        val sbMaskExp = SeekBar(this).apply {
+            max = 160; progress = 80
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    edMaskExp = p - 80; tvMaskExp.text = "Eksposur Mask: $edMaskExp"
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        val tvMaskWarm = TextView(this).apply { text = "Kehangatan Mask: 0"; setTextColor(textMuted); textSize = 11f }
+        val sbMaskWarm = SeekBar(this).apply {
+            max = 160; progress = 80
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    edMaskWarm = p - 80; tvMaskWarm.text = "Kehangatan Mask: $edMaskWarm"
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        p5Mask.addView(tvMaskExp); p5Mask.addView(sbMaskExp)
+        p5Mask.addView(tvMaskWarm); p5Mask.addView(sbMaskWarm)
+        p5Mask.addView(makeBtn("TERAPKAN MASK", true) { applySelectiveMaskAction() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply { topMargin = dp(6) })
+        edToolPanels[5] = p5Mask; drawerInner.addView(p5Mask)
+
+        // Tool 6: Remove (Hapus Objek Offline + AI BYOK)
+        val p6Rem = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        p6Rem.addView(sectionTitle("REMOVE / HAPUS OBJEK (OFFLINE & AI BYOK)"))
+        val tvBrushR = TextView(this).apply { text = "Ukuran Kuas Hapus: 56 px"; setTextColor(textMuted); textSize = 11f }
+        val sbBrushR = SeekBar(this).apply {
+            max = 122; progress = 38
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    edBrushSize = (p + 18).toFloat()
+                    tvBrushR.text = "Ukuran Kuas Hapus: ${edBrushSize.toInt()} px"
+                    edMaskView?.brushSizePx = edBrushSize
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        p6Rem.addView(tvBrushR); p6Rem.addView(sbBrushR)
+        val rCtrlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, dp(6)) }
+        rCtrlRow.addView(makeSmallBtn("UNDO") { edMaskView?.undo() }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
+        rCtrlRow.addView(makeSmallBtn("BERSIHKAN KUAS") { edMaskView?.clearAll() }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        p6Rem.addView(rCtrlRow)
+        p6Rem.addView(makeBtn("HAPUS OBJEK (OFFLINE)", true) { applyRemoveObjectAction(useOnlineApi = false) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply { bottomMargin = dp(6) })
+        p6Rem.addView(makeBtn("HAPUS AI (BYOK API)", false) { applyRemoveObjectAction(useOnlineApi = true) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)).apply { bottomMargin = dp(6) })
+        p6Rem.addView(makeSmallBtn("KEMBALIKAN FOTO ASLI") { restoreOriginalPhotoFile() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)))
+        edToolPanels[6] = p6Rem; drawerInner.addView(p6Rem)
+
+        // Tool 7: Putar, Watermark, Tempel Semua & Reset
+        val p7Putar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        p7Putar.addView(sectionTitle("WATERMARK, PUTAR & BATCH"))
         val etWm = makeInput("Teks watermark (contoh: @angleshoot.media)", InputType.TYPE_CLASS_TEXT)
-        p5Putar.addView(etWm)
+        p7Putar.addView(etWm)
         val wmRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        wmRow.addView(makeSmallBtn("TERAPKAN WM") { edParams.watermarkText = etWm.text.toString(); scheduleEditorPreview() }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
-        wmRow.addView(makeSmallBtn("PUTAR 90°") { edParams.rotationDeg = (edParams.rotationDeg + 90f) % 360f; scheduleEditorPreview() }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
-        wmRow.addView(makeSmallBtn("RESET ALL") { edParams.reset(); syncSlidersFromParams(); scheduleEditorPreview() }, LinearLayout.LayoutParams(0, dp(38), 1f))
-        p5Putar.addView(wmRow)
-        p5Putar.addView(makeBtn("TEMPEL EDIT KE SEMUA FOTO", true) { applyTemplateToAllGallery() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply { topMargin = dp(8) })
-        edToolPanels[5] = p5Putar; drawerInner.addView(p5Putar)
+        wmRow.addView(makeSmallBtn("TERAPKAN WM") { edParams.watermarkText = etWm.text.toString(); markCurrentEdited(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        wmRow.addView(makeSmallBtn("PUTAR 90°") { edParams.rotationDeg = (edParams.rotationDeg + 90f) % 360f; markCurrentEdited(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        wmRow.addView(makeSmallBtn("RESET ALL") { edParams.reset(); syncSlidersFromParams(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        p7Putar.addView(wmRow)
+        p7Putar.addView(makeBtn("TEMPEL EDIT KE SEMUA FOTO", true) { applyTemplateToAllGallery() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply { topMargin = dp(8) })
+        edToolPanels[7] = p7Putar; drawerInner.addView(p7Putar)
 
         edToolDrawer!!.addView(drawerInner)
         detRoot.addView(edToolDrawer)
 
-        // Floating rounded 6-icon Lightroom-style toolbar
+        // Floating rounded 8-icon scrollable Lightroom-style toolbar
         val pillWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setBackgroundColor(Color.parseColor("#08080B"))
-            setPadding(dp(10), dp(8), dp(10), dp(12))
+            setPadding(dp(8), dp(8), dp(8), dp(12))
+        }
+        val pillScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            background = roundBg(Color.parseColor("#1B1B22"), 18f, Color.parseColor("#2E2E3A"), 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         val toolPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = roundBg(Color.parseColor("#1B1B22"), 18f, Color.parseColor("#2E2E3A"), 1)
-            setPadding(dp(4), dp(8), dp(4), dp(8))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setPadding(dp(6), dp(8), dp(6), dp(8))
         }
-        val toolNames = arrayOf("Auto", "Preset", "Cahaya", "Warna", "Detail", "Putar")
-        val toolIcons = arrayOf("✧", "✦", "☀", "◑", "△", "↻")
-        for (i in 0..5) {
+        val toolNames = arrayOf("Auto", "Preset", "Cahaya", "Warna", "Detail", "Mask", "Remove", "Putar")
+        val toolIcons = arrayOf("✧", "✦", "☀", "◑", "△", "◎", "⌫", "↻")
+        for (i in 0..7) {
             val ti = i
             val btnBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                setPadding(0, dp(4), 0, dp(2))
+                layoutParams = LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.WRAP_CONTENT)
+                setPadding(dp(2), dp(4), dp(2), dp(2))
                 setOnClickListener { toggleEdTool(ti) }
             }
             val ic = TextView(this).apply { text = toolIcons[i]; textSize = 15.5f; setTextColor(textPri); gravity = Gravity.CENTER }
@@ -1160,7 +1276,8 @@ class MainActivity : AppCompatActivity() {
             btnBox.addView(ic); btnBox.addView(lb); btnBox.addView(dot)
             toolPill.addView(btnBox)
         }
-        pillWrap.addView(toolPill)
+        pillScroll.addView(toolPill)
+        pillWrap.addView(pillScroll)
         detRoot.addView(pillWrap)
 
         edGalleryWrap = galRoot
@@ -1248,6 +1365,7 @@ class MainActivity : AppCompatActivity() {
             val sangat = edBlurScores.values.count { it < 35.0 }
             val std = edBlurScores.values.count { it in 35.0..74.99 }
             val ketat = edBlurScores.values.count { it in 75.0..129.99 }
+            saveEdState()
             toast("Scan selesai! Sangat Blur: $sangat • Standar: $std • Ketat: $ketat")
             refreshEdGallery()
         }
@@ -1266,6 +1384,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         edAlbumFilter = 0
+        saveEdState()
         refreshEdGallery()
         toast("Dipulihkan: $count foto kembali ke Semua foto.")
     }
@@ -1279,6 +1398,7 @@ class MainActivity : AppCompatActivity() {
                 edEditedSet.add(u)
             }
         }
+        saveEdState()
         refreshEdGallery()
         toast("Edit diterapkan ke semua ${edEditedSet.size} foto!")
     }
@@ -1343,11 +1463,22 @@ class MainActivity : AppCompatActivity() {
             edToolDrawer?.visibility = View.VISIBLE
             edToolDrawer?.scrollTo(0, 0)
         }
-        for (i in 0..5) {
+        for (i in 0..7) {
             val active = (i == edActiveTool)
             edToolPanels[i]?.visibility = if (active) View.VISIBLE else View.GONE
             edToolDots[i]?.visibility = if (active) View.VISIBLE else View.INVISIBLE
             edToolLabels[i]?.setTextColor(if (active) gold else textMuted)
+        }
+        val mv = edMaskView
+        if (edActiveTool == 5 || edActiveTool == 6) {
+            if (edSideBySide) { edSideBySide = false; updateEdPreviewMode() }
+            mv?.visibility = View.VISIBLE
+            mv?.overlayColor = if (edActiveTool == 5) Color.argb(115, 212, 167, 44) else Color.argb(125, 248, 113, 113)
+            mv?.eraseMode = false
+            mv?.brushSizePx = edBrushSize
+            mv?.invalidate()
+        } else {
+            mv?.visibility = View.GONE
         }
     }
 
@@ -1364,7 +1495,23 @@ class MainActivity : AppCompatActivity() {
         loadEditorPhoto(uri)
     }
 
+    private fun saveEdState() {
+        EditorStore.saveState(this, edLibrary, edEditedSet, edDeletedSet, edBlurScores, edPhotoParams)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        edUri?.let { edPhotoParams[it] = edParams.deepCopy() }
+        saveEdState()
+    }
+
     private fun closeEdDetail() {
+        edUri?.let {
+            if (edEditedSet.contains(it)) edPhotoParams[it] = edParams.deepCopy()
+        }
+        saveEdState()
+        edMaskView?.clearAll()
+        edMaskView?.visibility = View.GONE
         edInDetailMode = false
         edActiveTool = -1
         edToolDrawer?.visibility = View.GONE
@@ -1373,6 +1520,97 @@ class MainActivity : AppCompatActivity() {
         mainHeaderView?.visibility = View.VISIBLE
         mainNavBarView?.visibility = View.VISIBLE
         refreshEdGallery()
+    }
+
+    private fun backupOriginalFileIfNeeded(uri: Uri): java.io.File? {
+        if (uri.scheme != "file") return null
+        val f = uri.path?.let { java.io.File(it) } ?: return null
+        if (!f.exists()) return null
+        val bak = java.io.File(f.parentFile, "${f.name}.orig")
+        if (!bak.exists()) f.copyTo(bak, overwrite = false)
+        return f
+    }
+
+    private fun applySelectiveMaskAction() {
+        val mv = edMaskView ?: return
+        val uri = edUri ?: run { toast("Pilih foto dulu."); return }
+        if (!mv.hasStrokes()) { toast("Sapu jari pada area foto dulu untuk membuat Mask."); return }
+        val expV = edMaskExp; val warmV = edMaskWarm
+        toast("Menerapkan Mask selektif...")
+        uiScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    val f = backupOriginalFileIfNeeded(uri) ?: return@withContext false
+                    val src = decodeScaled(uri, 1600) ?: return@withContext false
+                    val maskBmp = mv.renderMaskBitmap(src.width, src.height, blackWhiteForApi = false)
+                    val res = EditorStore.applySelectiveMask(src, maskBmp, expV, warmV)
+                    f.outputStream().use { res.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                    src.recycle(); maskBmp.recycle(); res.recycle()
+                    true
+                } catch (_: Exception) { false }
+            }
+            if (ok) {
+                mv.clearAll()
+                markCurrentEdited()
+                saveEdState()
+                loadEditorPhoto(uri)
+                toast("Mask selektif berhasil diterapkan!")
+            } else {
+                toast("Gagal menerapkan Mask.")
+            }
+        }
+    }
+
+    private fun applyRemoveObjectAction(useOnlineApi: Boolean) {
+        val mv = edMaskView ?: return
+        val uri = edUri ?: run { toast("Pilih foto dulu."); return }
+        if (!mv.hasStrokes()) { toast("Sapu jari pada objek yang ingin dihapus."); return }
+        val apiKey = prefs.getString("ai_api_key", "")?.trim() ?: ""
+        if (useOnlineApi && apiKey.isEmpty()) {
+            toast("Isi API Key BYOK dulu di tab 05 SETELAN.")
+            return
+        }
+        toast(if (useOnlineApi) "Menghapus objek via AI API..." else "Menghapus objek offline...")
+        uiScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    val f = backupOriginalFileIfNeeded(uri) ?: return@withContext false
+                    val src = decodeScaled(uri, if (useOnlineApi) 1400 else 1080) ?: return@withContext false
+                    val maskBmp = mv.renderMaskBitmap(src.width, src.height, blackWhiteForApi = useOnlineApi)
+                    val res = if (useOnlineApi) {
+                        EditorStore.callClipdropCleanup(src, maskBmp, apiKey)
+                    } else {
+                        EditorStore.localInpaint(src, maskBmp)
+                    }
+                    src.recycle(); maskBmp.recycle()
+                    if (res == null) return@withContext false
+                    f.outputStream().use { res.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                    res.recycle()
+                    true
+                } catch (_: Exception) { false }
+            }
+            if (ok) {
+                mv.clearAll()
+                markCurrentEdited()
+                saveEdState()
+                loadEditorPhoto(uri)
+                toast(if (useOnlineApi) "Objek dihapus via AI!" else "Objek dihapus (Offline)!")
+            } else {
+                toast(if (useOnlineApi) "Gagal memanggil API. Cek koneksi & API Key." else "Gagal menghapus objek.")
+            }
+        }
+    }
+
+    private fun restoreOriginalPhotoFile() {
+        val uri = edUri ?: return
+        if (uri.scheme != "file") { toast("Belum ada backup asli."); return }
+        val f = uri.path?.let { java.io.File(it) } ?: return
+        val bak = java.io.File(f.parentFile, "${f.name}.orig")
+        if (!bak.exists()) { toast("Foto ini belum pernah diubah dengan Mask/Remove."); return }
+        bak.copyTo(f, overwrite = true)
+        edMaskView?.clearAll()
+        loadEditorPhoto(uri)
+        toast("Foto dikembalikan ke versi asli!")
     }
 
     private fun showEdAlbumDialog() {
@@ -1466,10 +1704,10 @@ class MainActivity : AppCompatActivity() {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
                     val v = p + minV
                     tv.text = "$label: $v"
-                    if (fromUser) { onChange(v); scheduleEditorPreview() }
+                    if (fromUser) { onChange(v); scheduleEditorPreview(false) }
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) { scheduleEditorPreview(true) }
             })
         }
         edSliders[key] = sb
@@ -1512,22 +1750,33 @@ class MainActivity : AppCompatActivity() {
     private fun loadEditorPhoto(uri: Uri) {
         edUri = uri
         uiScope.launch {
-            val bmp = withContext(Dispatchers.IO) { decodeScaled(uri, 1080) }
-            if (bmp == null) { toast("Gagal membaca foto."); return@launch }
-            edOrigPreview = bmp
-            edEditPreview = bmp
+            val pair = withContext(Dispatchers.IO) {
+                val full = decodeScaled(uri, 1080) ?: return@withContext null
+                val maxSide = max(full.width, full.height)
+                val drag = if (maxSide > 540) {
+                    val scale = 540f / maxSide
+                    Bitmap.createScaledBitmap(full, max(1, (full.width * scale).roundToInt()), max(1, (full.height * scale).roundToInt()), true)
+                } else full
+                full to drag
+            }
+            if (pair == null) { toast("Gagal membaca foto."); return@launch }
+            edOrigPreview = pair.first
+            edDragPreview = pair.second
+            edEditPreview = pair.first
             edShowBefore = false
-            ivEdBeforeSide?.setImageBitmap(bmp)
-            ivEdPreview?.setImageBitmap(bmp)
-            scheduleEditorPreview()
+            ivEdBeforeSide?.setImageBitmap(pair.first)
+            ivEdPreview?.setImageBitmap(pair.first)
+            scheduleEditorPreview(true)
         }
     }
 
-    private fun scheduleEditorPreview() {
-        val src = edOrigPreview ?: return
+    private fun scheduleEditorPreview(finalPass: Boolean = false) {
+        val src = (if (finalPass) edOrigPreview else edDragPreview) ?: edOrigPreview ?: return
         edRenderJob?.cancel()
+        val snapshot = edParams.deepCopy()
         edRenderJob = uiScope.launch {
-            val edited = withContext(Dispatchers.Default) { PhotoEngine.applyEdits(src, edParams) }
+            if (!finalPass) delay(110)
+            val edited = withContext(Dispatchers.Default) { PhotoEngine.applyEdits(src, snapshot) }
             edEditPreview = edited
             if (!edShowBefore) ivEdPreview?.setImageBitmap(edited)
         }
@@ -1652,11 +1901,33 @@ class MainActivity : AppCompatActivity() {
     private fun decodeScaled(uri: Uri, maxDim: Int): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         var sample = 1
         val largest = max(bounds.outWidth, bounds.outHeight)
         while (largest / sample > maxDim) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
+        val orientation = try {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.postRotate(90f); matrix.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.postRotate(270f); matrix.postScale(-1f, 1f) }
+            else -> return bmp
+        }
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+        if (rotated != bmp) bmp.recycle()
+        return rotated
     }
 
     private fun makeCard(): LinearLayout = LinearLayout(this).apply {

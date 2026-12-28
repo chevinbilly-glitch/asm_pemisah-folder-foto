@@ -1,6 +1,7 @@
 package com.angleshootmedia.pemisahfoto
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -308,5 +309,93 @@ class ZoomImageView(context: Context) : ImageView(context) {
             }
         }
         return true
+    }
+}
+
+
+class MaskPaintView(context: Context) : View(context) {
+    private data class Stroke(val path: Path, val widthPx: Float, val isErase: Boolean)
+    private val strokes = mutableListOf<Stroke>()
+    private var curPath: Path? = null
+    var brushSizePx: Float = 56f
+    var eraseMode: Boolean = false
+    var overlayColor: Int = Color.argb(115, 239, 68, 68)
+    var onStrokeDone: (() -> Unit)? = null
+
+    private val pDraw = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val pErase = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.argb(160, 20, 20, 26)
+    }
+
+    fun hasStrokes(): Boolean = strokes.isNotEmpty()
+    fun undo() { if (strokes.isNotEmpty()) { strokes.removeAt(strokes.lastIndex); invalidate() } }
+    fun clearAll() { strokes.clear(); curPath = null; invalidate() }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        for (st in strokes) {
+            val pt = if (st.isErase) pErase else pDraw.apply { color = overlayColor }
+            pt.strokeWidth = st.widthPx
+            canvas.drawPath(st.path, pt)
+        }
+        curPath?.let { cp ->
+            val pt = if (eraseMode) pErase else pDraw.apply { color = overlayColor }
+            pt.strokeWidth = brushSizePx
+            canvas.drawPath(cp, pt)
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.action) {
+            MotionEvent.ACTION_DOWN -> {
+                curPath = Path().apply { moveTo(event.x, event.y) }
+                invalidate()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                curPath?.lineTo(event.x, event.y)
+                invalidate()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                curPath?.let { strokes.add(Stroke(it, brushSizePx, eraseMode)) }
+                curPath = null
+                invalidate()
+                onStrokeDone?.invoke()
+            }
+        }
+        return true
+    }
+
+    fun renderMaskBitmap(targetW: Int, targetH: Int, blackWhiteForApi: Boolean = false): Bitmap {
+        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        if (blackWhiteForApi) c.drawColor(Color.BLACK)
+        val sx = targetW.toFloat() / width.coerceAtLeast(1)
+        val sy = targetH.toFloat() / height.coerceAtLeast(1)
+        val avgS = (sx + sy) * 0.5f
+        val pOn = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+            color = Color.WHITE
+        }
+        val pOff = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+            color = if (blackWhiteForApi) Color.BLACK else Color.TRANSPARENT
+            if (!blackWhiteForApi) xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
+        }
+        c.save()
+        c.scale(sx, sy)
+        for (st in strokes) {
+            val pt = if (st.isErase) pOff else pOn
+            pt.strokeWidth = st.widthPx * (avgS / avgS.coerceAtLeast(0.01f))
+            c.drawPath(st.path, pt)
+        }
+        c.restore()
+        return bmp
     }
 }
