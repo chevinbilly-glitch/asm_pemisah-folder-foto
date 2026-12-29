@@ -62,7 +62,10 @@ object EditorStore {
         put("cgShdHue", p.cgShdHue.toDouble()); put("cgShdSat", p.cgShdSat); put("cgShdLum", p.cgShdLum)
         put("cgHiHue", p.cgHiHue.toDouble()); put("cgHiSat", p.cgHiSat); put("cgHiLum", p.cgHiLum)
         put("cgBlending", p.cgBlending); put("cgBalance", p.cgBalance)
-        put("rotationDeg", p.rotationDeg.toDouble()); put("watermarkText", p.watermarkText)
+        put("rotationDeg", p.rotationDeg.toDouble()); put("aspectRatioIdx", p.aspectRatioIdx)
+        put("straightenDeg", p.straightenDeg.toDouble()); put("flipH", p.flipH); put("flipV", p.flipV)
+        put("geoVert", p.geoVert); put("geoHoriz", p.geoHoriz); put("geoScale", p.geoScale); put("geoDistort", p.geoDistort)
+        put("watermarkText", p.watermarkText)
     }
 
     fun paramsFromJson(o: JSONObject): EditParams {
@@ -89,6 +92,11 @@ object EditorStore {
         p.cgHiHue = o.optDouble("cgHiHue", 0.0).toFloat(); p.cgHiSat = o.optInt("cgHiSat"); p.cgHiLum = o.optInt("cgHiLum")
         p.cgBlending = o.optInt("cgBlending", 50); p.cgBalance = o.optInt("cgBalance", 0)
         p.rotationDeg = o.optDouble("rotationDeg", 0.0).toFloat()
+        p.aspectRatioIdx = o.optInt("aspectRatioIdx", 0)
+        p.straightenDeg = o.optDouble("straightenDeg", 0.0).toFloat()
+        p.flipH = o.optBoolean("flipH", false); p.flipV = o.optBoolean("flipV", false)
+        p.geoVert = o.optInt("geoVert", 0); p.geoHoriz = o.optInt("geoHoriz", 0)
+        p.geoScale = o.optInt("geoScale", 100); p.geoDistort = o.optInt("geoDistort", 0)
         p.watermarkText = o.optString("watermarkText", "")
         return p
     }

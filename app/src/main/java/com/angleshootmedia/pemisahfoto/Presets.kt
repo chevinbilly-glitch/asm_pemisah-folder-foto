@@ -15,6 +15,8 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import kotlin.random.Random
 
 data class EditParams(
@@ -56,6 +58,14 @@ data class EditParams(
     var cgBlending: Int = 50,
     var cgBalance: Int = 0,
     var rotationDeg: Float = 0f,
+    var aspectRatioIdx: Int = 0, // 0=Asli, 1=1:1, 2=4:5, 3=9:16, 4=16:9, 5=3:2, 6=4:3
+    var straightenDeg: Float = 0f,
+    var flipH: Boolean = false,
+    var flipV: Boolean = false,
+    var geoVert: Int = 0,
+    var geoHoriz: Int = 0,
+    var geoScale: Int = 100,
+    var geoDistort: Int = 0,
     var watermarkText: String = ""
 ) {
     fun reset() {
@@ -74,7 +84,8 @@ data class EditParams(
         cgShdHue = 0f; cgShdSat = 0; cgShdLum = 0
         cgHiHue = 0f; cgHiSat = 0; cgHiLum = 0
         cgBlending = 50; cgBalance = 0
-        rotationDeg = 0f
+        rotationDeg = 0f; aspectRatioIdx = 0; straightenDeg = 0f; flipH = false; flipV = false
+        geoVert = 0; geoHoriz = 0; geoScale = 100; geoDistort = 0
     }
 
     fun deepCopy(): EditParams = EditParams(
@@ -93,7 +104,9 @@ data class EditParams(
         cgShdHue = cgShdHue, cgShdSat = cgShdSat, cgShdLum = cgShdLum,
         cgHiHue = cgHiHue, cgHiSat = cgHiSat, cgHiLum = cgHiLum,
         cgBlending = cgBlending, cgBalance = cgBalance,
-        rotationDeg = rotationDeg, watermarkText = watermarkText
+        rotationDeg = rotationDeg, aspectRatioIdx = aspectRatioIdx, straightenDeg = straightenDeg,
+        flipH = flipH, flipV = flipV, geoVert = geoVert, geoHoriz = geoHoriz,
+        geoScale = geoScale, geoDistort = geoDistort, watermarkText = watermarkText
     )
 }
 
@@ -232,16 +245,83 @@ object PhotoEngine {
         )
     }
 
-    fun applyEdits(source: Bitmap, p: EditParams): Bitmap {
-        val base = if (p.rotationDeg % 360f != 0f) {
-            val m = Matrix().apply { postRotate(p.rotationDeg) }
+    private val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+    private val pool = Executors.newFixedThreadPool(workerCount)
+
+    private fun applyGeometryAndCrop(source: Bitmap, p: EditParams): Bitmap {
+        var cur = if (p.rotationDeg % 360f != 0f || p.flipH || p.flipV) {
+            val m = Matrix()
+            if (p.rotationDeg % 360f != 0f) m.postRotate(p.rotationDeg)
+            if (p.flipH || p.flipV) m.postScale(if (p.flipH) -1f else 1f, if (p.flipV) -1f else 1f)
             Bitmap.createBitmap(source, 0, 0, source.width, source.height, m, true)
-        } else source.copy(Bitmap.Config.ARGB_8888, true)
+        } else source
+
+        val hasGeo = abs(p.straightenDeg) > 0.05f || p.geoVert != 0 || p.geoHoriz != 0 || p.geoScale != 100 || p.geoDistort != 0
+        if (hasGeo) {
+            val w = cur.width.toFloat()
+            val h = cur.height.toFloat()
+            val out = Bitmap.createBitmap(cur.width, cur.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            canvas.drawColor(Color.BLACK)
+            val m = Matrix()
+            if (p.geoVert != 0 || p.geoHoriz != 0 || p.geoDistort != 0) {
+                val dv = (p.geoVert / 100f) * w * 0.22f
+                val dh = (p.geoHoriz / 100f) * h * 0.22f
+                val dd = (p.geoDistort / 100f) * min(w, h) * 0.12f
+                val srcPts = floatArrayOf(0f, 0f, w, 0f, 0f, h, w, h)
+                val dstPts = floatArrayOf(
+                    max(0f, dv) - dd, max(0f, dh) - dd,
+                    w - max(0f, dv) + dd, max(0f, -dh) - dd,
+                    max(0f, -dv) - dd, h - max(0f, dh) + dd,
+                    w - max(0f, -dv) + dd, h - max(0f, -dh) + dd
+                )
+                m.setPolyToPoly(srcPts, 0, dstPts, 0, 4)
+            }
+            val angRad = Math.toRadians(abs(p.straightenDeg).toDouble())
+            val autoScale = if (abs(p.straightenDeg) > 0.05f) (cos(angRad) + sin(angRad) * max(w / h, h / w)).toFloat() else 1f
+            val totalScale = autoScale * (p.geoScale / 100f)
+            if (abs(p.straightenDeg) > 0.05f) m.postRotate(p.straightenDeg, w * 0.5f, h * 0.5f)
+            if (abs(totalScale - 1f) > 0.002f) m.postScale(totalScale, totalScale, w * 0.5f, h * 0.5f)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(cur, m, paint)
+            if (cur != source) cur.recycle()
+            cur = out
+        }
+
+        val targetRatio = when (p.aspectRatioIdx) {
+            1 -> 1f
+            2 -> 4f / 5f
+            3 -> 9f / 16f
+            4 -> 16f / 9f
+            5 -> 3f / 2f
+            6 -> 4f / 3f
+            else -> 0f
+        }
+        if (targetRatio > 0f) {
+            val w = cur.width
+            val h = cur.height
+            val curRatio = w.toFloat() / h.toFloat()
+            val (cw, ch) = if (curRatio > targetRatio) {
+                (h * targetRatio).roundToInt().coerceIn(1, w) to h
+            } else {
+                w to (w / targetRatio).roundToInt().coerceIn(1, h)
+            }
+            val ox = (w - cw) / 2
+            val oy = (h - ch) / 2
+            val cropped = Bitmap.createBitmap(cur, ox, oy, cw, ch)
+            if (cur != source) cur.recycle()
+            cur = cropped
+        }
+
+        return if (cur == source) source.copy(Bitmap.Config.ARGB_8888, true)
+        else if (!cur.isMutable) cur.copy(Bitmap.Config.ARGB_8888, true).also { cur.recycle() }
+        else cur
+    }
+
+    fun applyEdits(source: Bitmap, p: EditParams): Bitmap {
+        val base = applyGeometryAndCrop(source, p)
 
         val w = base.width; val h = base.height
-        val px = IntArray(w * h)
-        base.getPixels(px, 0, w, 0, 0, w, h)
-
         val expMul = 2.0.pow(p.exposure / 65.0).toFloat()
         val conFac = 1f + (p.contrast / 135f) + (p.dehaze / 320f)
         val dehazeOff = -p.dehaze * 0.22f
@@ -269,117 +349,158 @@ object PhotoEngine {
         for (i in 0..7) {
             if (p.hslHue[i] != 0 || p.hslSat[i] != 0 || p.hslLum[i] != 0) { hasHsl = true; break }
         }
-
+        val hasTone = p.highlights != 0 || p.shadows != 0 || p.whites != 0 || p.blacks != 0
+        val hasClar = abs(clarAmt) > 0.01f
+        val hasCurves = lutRgb != null || lutR != null || lutG != null || lutB != null
         val shRgb = hueToRgb(p.cgShdHue); val mdRgb = hueToRgb(p.cgMidHue); val hiRgb = hueToRgb(p.cgHiHue)
         val shS = p.cgShdSat / 180f; val mdS = p.cgMidSat / 180f; val hiS = p.cgHiSat / 180f
+        val hasCg = shS > 0.001f || mdS > 0.001f || hiS > 0.001f || p.cgShdLum != 0 || p.cgMidLum != 0 || p.cgHiLum != 0
+        val hasSatVib = p.bwMode || p.saturation != 0 || p.vibrance != 0
+        val hasVig = abs(vigAmt) > 0.01f
+        val hasGrain = grainAmt > 0.5f
+        val hasPixelWork = p.exposure != 0 || p.contrast != 0 || p.dehaze != 0 || p.temp != 0 || p.tint != 0 ||
+            hasTone || hasClar || hasCurves || hasHsl || hasCg || hasSatVib || hasVig || hasGrain ||
+            p.nrLuma > 3 || p.nrColor > 3 || p.sharpness > 2
+
+        if (!hasPixelWork) {
+            if (p.watermarkText.trim().isNotEmpty()) {
+                val canvas = Canvas(base)
+                val txtSize = max(18f, base.width * 0.032f)
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(175, 255, 255, 255)
+                    textSize = txtSize
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    setShadowLayer(6f, 2f, 2f, Color.argb(180, 0, 0, 0))
+                }
+                val tw = paint.measureText(p.watermarkText.trim())
+                canvas.drawText(p.watermarkText.trim(), base.width - tw - txtSize * 0.8f, base.height - txtSize * 0.8f, paint)
+            }
+            return base
+        }
+
+        val px = IntArray(w * h)
+        base.getPixels(px, 0, w, 0, 0, w, h)
         val balShift = p.cgBalance / 200f
         val cx = w * 0.5f; val cy = h * 0.5f
         val maxD = sqrt(cx * cx + cy * cy).coerceAtLeast(1f)
-        val rng = Random(42)
-        val hsv = FloatArray(3)
 
-        for (y in 0 until h) {
-            val dy = (y - cy) / maxD
-            val rowOff = y * w
-            for (x in 0 until w) {
-                val c = px[rowOff + x]
-                var r = ((c shr 16) and 0xFF) * expMul
-                var g = ((c shr 8) and 0xFF) * expMul
-                var b = (c and 0xFF) * expMul
+        val chunks = if (h >= 120) workerCount else 1
+        val latch = CountDownLatch(chunks)
+        val rowsPerChunk = (h + chunks - 1) / chunks
+        for (cIdx in 0 until chunks) {
+            val yStart = cIdx * rowsPerChunk
+            val yEnd = min(h, yStart + rowsPerChunk)
+            pool.execute {
+                val rng = Random(42 + cIdx * 997)
+                val hsv = FloatArray(3)
+                for (y in yStart until yEnd) {
+                    val dy = (y - cy) / maxD
+                    val rowOff = y * w
+                    for (x in 0 until w) {
+                        val c = px[rowOff + x]
+                        var r = ((c shr 16) and 0xFF) * expMul
+                        var g = ((c shr 8) and 0xFF) * expMul
+                        var b = (c and 0xFF) * expMul
 
-                // WB + Dehaze + Contrast
-                r += tempShift + tintShift * 0.3f + dehazeOff
-                g -= tintShift * 0.5f - dehazeOff
-                b -= tempShift - tintShift * 0.3f - dehazeOff
-                r = (r - 128f) * conFac + 128f
-                g = (g - 128f) * conFac + 128f
-                b = (b - 128f) * conFac + 128f
-
-                // Tone recovery + midtone clarity push
-                val lum = (0.299f * r + 0.587f * g + 0.114f * b).coerceIn(0f, 255f) / 255f
-                val shMask = (1f - lum) * (1f - lum)
-                val hiMask = lum * lum
-                val toneDelta = (shAmt * 42f * shMask) + (hiAmt * 42f * hiMask) + (whAmt * 24f * hiMask * lum) + (blAmt * 28f * shMask * (1f - lum))
-                r += toneDelta; g += toneDelta; b += toneDelta
-                if (abs(clarAmt) > 0.01f) {
-                    val midW = (1f - abs(lum - 0.5f) * 2f).coerceIn(0f, 1f)
-                    val cf = 1f + clarAmt * 0.28f * midW
-                    r = (r - 128f) * cf + 128f
-                    g = (g - 128f) * cf + 128f
-                    b = (b - 128f) * cf + 128f
-                }
-
-                // Point Curves (RGB + R/G/B) + Refine Saturation
-                if (lutRgb != null || lutR != null || lutG != null || lutB != null) {
-                    var cr = if (lutRgb != null) lutRgb[clamp255(r)].toFloat() else r
-                    var cg = if (lutRgb != null) lutRgb[clamp255(g)].toFloat() else g
-                    var cb = if (lutRgb != null) lutRgb[clamp255(b)].toFloat() else b
-                    if (lutR != null) cr = lutR[clamp255(cr)].toFloat()
-                    if (lutG != null) cg = lutG[clamp255(cg)].toFloat()
-                    if (lutB != null) cb = lutB[clamp255(cb)].toFloat()
-                    val cLum = 0.299f * cr + 0.587f * cg + 0.114f * cb
-                    r = cLum + (cr - cLum) * refSat
-                    g = cLum + (cg - cLum) * refSat
-                    b = cLum + (cb - cLum) * refSat
-                }
-
-                // HSL 8-Channel Color Mixer
-                if (hasHsl && !p.bwMode) {
-                    Color.RGBToHSV(clamp255(r), clamp255(g), clamp255(b), hsv)
-                    var dH = 0f; var dS = 0f; var dL = 0f
-                    for (ci in 0..7) {
-                        var dist = abs(hsv[0] - PresetCatalog.HSL_CENTERS[ci])
-                        if (dist > 180f) dist = 360f - dist
-                        if (dist < 42f) {
-                            val wt = (1f - dist / 42f)
-                            dH += p.hslHue[ci] * 0.35f * wt
-                            dS += (p.hslSat[ci] / 100f) * wt
-                            dL += (p.hslLum[ci] / 100f) * 0.32f * wt
+                        r += tempShift + tintShift * 0.3f + dehazeOff
+                        g -= tintShift * 0.5f - dehazeOff
+                        b -= tempShift - tintShift * 0.3f - dehazeOff
+                        if (conFac != 1f) {
+                            r = (r - 128f) * conFac + 128f
+                            g = (g - 128f) * conFac + 128f
+                            b = (b - 128f) * conFac + 128f
                         }
+
+                        if (hasTone || hasClar) {
+                            val lum = (0.299f * r + 0.587f * g + 0.114f * b).coerceIn(0f, 255f) / 255f
+                            if (hasTone) {
+                                val shMask = (1f - lum) * (1f - lum)
+                                val hiMask = lum * lum
+                                val toneDelta = (shAmt * 42f * shMask) + (hiAmt * 42f * hiMask) + (whAmt * 24f * hiMask * lum) + (blAmt * 28f * shMask * (1f - lum))
+                                r += toneDelta; g += toneDelta; b += toneDelta
+                            }
+                            if (hasClar) {
+                                val midW = (1f - abs(lum - 0.5f) * 2f).coerceIn(0f, 1f)
+                                val cf = 1f + clarAmt * 0.28f * midW
+                                r = (r - 128f) * cf + 128f
+                                g = (g - 128f) * cf + 128f
+                                b = (b - 128f) * cf + 128f
+                            }
+                        }
+
+                        if (hasCurves) {
+                            var cr = if (lutRgb != null) lutRgb[clamp255(r)].toFloat() else r
+                            var cg = if (lutRgb != null) lutRgb[clamp255(g)].toFloat() else g
+                            var cb = if (lutRgb != null) lutRgb[clamp255(b)].toFloat() else b
+                            if (lutR != null) cr = lutR[clamp255(cr)].toFloat()
+                            if (lutG != null) cg = lutG[clamp255(cg)].toFloat()
+                            if (lutB != null) cb = lutB[clamp255(cb)].toFloat()
+                            val cLum = 0.299f * cr + 0.587f * cg + 0.114f * cb
+                            r = cLum + (cr - cLum) * refSat
+                            g = cLum + (cg - cLum) * refSat
+                            b = cLum + (cb - cLum) * refSat
+                        }
+
+                        if (hasHsl && !p.bwMode) {
+                            Color.RGBToHSV(clamp255(r), clamp255(g), clamp255(b), hsv)
+                            var dH = 0f; var dS = 0f; var dL = 0f
+                            for (ci in 0..7) {
+                                var dist = abs(hsv[0] - PresetCatalog.HSL_CENTERS[ci])
+                                if (dist > 180f) dist = 360f - dist
+                                if (dist < 42f) {
+                                    val wt = (1f - dist / 42f)
+                                    dH += p.hslHue[ci] * 0.35f * wt
+                                    dS += (p.hslSat[ci] / 100f) * wt
+                                    dL += (p.hslLum[ci] / 100f) * 0.32f * wt
+                                }
+                            }
+                            hsv[0] = (hsv[0] + dH + 360f) % 360f
+                            hsv[1] = (hsv[1] * (1f + dS)).coerceIn(0f, 1f)
+                            hsv[2] = (hsv[2] + dL).coerceIn(0f, 1f)
+                            val col = Color.HSVToColor(hsv)
+                            r = ((col shr 16) and 0xFF).toFloat()
+                            g = ((col shr 8) and 0xFF).toFloat()
+                            b = (col and 0xFF).toFloat()
+                        }
+
+                        if (hasCg) {
+                            val l = ((0.299f * r + 0.587f * g + 0.114f * b).coerceIn(0f, 255f) / 255f - balShift).coerceIn(0f, 1f)
+                            val ws = (1f - l).coerceIn(0f, 1f)
+                            val wm = (1f - abs(l - 0.5f) * 2f).coerceIn(0f, 1f)
+                            val wh = l.coerceIn(0f, 1f)
+                            val lumAdj = (p.cgShdLum * ws + p.cgMidLum * wm + p.cgHiLum * wh) * 0.35f
+                            r += lumAdj + (shRgb[0] - 0.5f) * ws * shS * 48f + (mdRgb[0] - 0.5f) * wm * mdS * 42f + (hiRgb[0] - 0.5f) * wh * hiS * 48f
+                            g += lumAdj + (shRgb[1] - 0.5f) * ws * shS * 48f + (mdRgb[1] - 0.5f) * wm * mdS * 42f + (hiRgb[1] - 0.5f) * wh * hiS * 48f
+                            b += lumAdj + (shRgb[2] - 0.5f) * ws * shS * 48f + (mdRgb[2] - 0.5f) * wm * mdS * 42f + (hiRgb[2] - 0.5f) * wh * hiS * 48f
+                        }
+
+                        if (hasSatVib) {
+                            val gray = 0.299f * r + 0.587f * g + 0.114f * b
+                            val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
+                            val curSat = if (mx > 1f) (mx - mn) / mx else 0f
+                            val effSat = (satMul + vibAmt * (1f - curSat)).coerceAtLeast(0f)
+                            r = gray + (r - gray) * effSat
+                            g = gray + (g - gray) * effSat
+                            b = gray + (b - gray) * effSat
+                        }
+
+                        if (hasVig) {
+                            val dx = (x - cx) / maxD
+                            val vf = (1f - vigAmt * (dx * dx + dy * dy).coerceIn(0f, 1.5f) * 0.65f).coerceIn(0.2f, 1.5f)
+                            r *= vf; g *= vf; b *= vf
+                        }
+                        if (hasGrain) {
+                            val n = (rng.nextFloat() - 0.5f) * grainAmt
+                            r += n; g += n; b += n
+                        }
+
+                        px[rowOff + x] = (0xFF shl 24) or (clamp255(r) shl 16) or (clamp255(g) shl 8) or clamp255(b)
                     }
-                    hsv[0] = (hsv[0] + dH + 360f) % 360f
-                    hsv[1] = (hsv[1] * (1f + dS)).coerceIn(0f, 1f)
-                    hsv[2] = (hsv[2] + dL).coerceIn(0f, 1f)
-                    val col = Color.HSVToColor(hsv)
-                    r = ((col shr 16) and 0xFF).toFloat()
-                    g = ((col shr 8) and 0xFF).toFloat()
-                    b = (col and 0xFF).toFloat()
                 }
-
-                // 3-Way Color Grading with Luminance & Balance
-                if (shS > 0.001f || mdS > 0.001f || hiS > 0.001f || p.cgShdLum != 0 || p.cgMidLum != 0 || p.cgHiLum != 0) {
-                    val l = ((0.299f * r + 0.587f * g + 0.114f * b).coerceIn(0f, 255f) / 255f - balShift).coerceIn(0f, 1f)
-                    val ws = (1f - l).coerceIn(0f, 1f)
-                    val wm = (1f - abs(l - 0.5f) * 2f).coerceIn(0f, 1f)
-                    val wh = l.coerceIn(0f, 1f)
-                    val lumAdj = (p.cgShdLum * ws + p.cgMidLum * wm + p.cgHiLum * wh) * 0.35f
-                    r += lumAdj + (shRgb[0] - 0.5f) * ws * shS * 48f + (mdRgb[0] - 0.5f) * wm * mdS * 42f + (hiRgb[0] - 0.5f) * wh * hiS * 48f
-                    g += lumAdj + (shRgb[1] - 0.5f) * ws * shS * 48f + (mdRgb[1] - 0.5f) * wm * mdS * 42f + (hiRgb[1] - 0.5f) * wh * hiS * 48f
-                    b += lumAdj + (shRgb[2] - 0.5f) * ws * shS * 48f + (mdRgb[2] - 0.5f) * wm * mdS * 42f + (hiRgb[2] - 0.5f) * wh * hiS * 48f
-                }
-
-                // Vibrance & Saturation
-                val gray = 0.299f * r + 0.587f * g + 0.114f * b
-                val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
-                val curSat = if (mx > 1f) (mx - mn) / mx else 0f
-                val effSat = (satMul + vibAmt * (1f - curSat)).coerceAtLeast(0f)
-                r = gray + (r - gray) * effSat
-                g = gray + (g - gray) * effSat
-                b = gray + (b - gray) * effSat
-
-                if (abs(vigAmt) > 0.01f) {
-                    val dx = (x - cx) / maxD
-                    val vf = (1f - vigAmt * (dx * dx + dy * dy).coerceIn(0f, 1.5f) * 0.65f).coerceIn(0.2f, 1.5f)
-                    r *= vf; g *= vf; b *= vf
-                }
-                if (grainAmt > 0.5f) {
-                    val n = (rng.nextFloat() - 0.5f) * grainAmt
-                    r += n; g += n; b += n
-                }
-
-                px[rowOff + x] = (0xFF shl 24) or (clamp255(r) shl 16) or (clamp255(g) shl 8) or clamp255(b)
+                latch.countDown()
             }
         }
+        latch.await()
 
         // Fast NR Luma / Color smoothing pass
         if (p.nrLuma > 3 || p.nrColor > 3) {

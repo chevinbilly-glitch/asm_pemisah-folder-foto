@@ -9,6 +9,8 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.RectF
+import android.graphics.LinearGradient
+import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.graphics.Typeface
 import android.view.GestureDetector
@@ -585,6 +587,12 @@ class LightroomSliderView(context: Context) : View(context) {
     var maxVal: Int = 100
     var defaultVal: Int = 0
     var isExposureFormat: Boolean = false
+    var isDegreeFormat: Boolean = false
+    var trackGradientColors: IntArray? = null
+        set(v) {
+            field = v
+            invalidate()
+        }
     var value: Int = 0
         set(v) {
             field = v.coerceIn(minVal, maxVal)
@@ -644,12 +652,18 @@ class LightroomSliderView(context: Context) : View(context) {
     }
 
     private fun formattedValue(): String {
-        return if (isExposureFormat) {
-            val ev = value / 25.0
-            val sign = if (ev > 0.005) "+ " else if (ev < -0.005) "- " else ""
-            sign + String.format(Locale("id", "ID"), "%.2f", kotlin.math.abs(ev))
-        } else {
-            when {
+        return when {
+            isExposureFormat -> {
+                val ev = value / 25.0
+                val sign = if (ev > 0.005) "+ " else if (ev < -0.005) "- " else ""
+                sign + String.format(Locale("id", "ID"), "%.2f", kotlin.math.abs(ev))
+            }
+            isDegreeFormat -> {
+                val deg = value.toDouble()
+                val sign = if (deg > 0.0) "+ " else if (deg < 0.0) "- " else ""
+                sign + String.format(Locale("id", "ID"), "%.2f°", kotlin.math.abs(deg))
+            }
+            else -> when {
                 value > 0 -> "+ $value"
                 value < 0 -> "- ${-value}"
                 else -> "0"
@@ -675,17 +689,24 @@ class LightroomSliderView(context: Context) : View(context) {
         val trackY = 40f * d
         val leftX = padX
         val span = (rightX - leftX).coerceAtLeast(1f)
-        canvas.drawLine(leftX, trackY, rightX, trackY, pTrack)
-
         val normVal = (value - minVal).toFloat() / (maxVal - minVal).coerceAtLeast(1).toFloat()
         val thumbX = leftX + normVal * span
         val normZero = (defaultVal - minVal).toFloat() / (maxVal - minVal).coerceAtLeast(1).toFloat()
         val zeroX = leftX + normZero * span
 
-        // Subtle zero tick
-        canvas.drawLine(zeroX, trackY - 4f * d, zeroX, trackY + 4f * d, pTrack)
-        // Active track segment between zero and thumb
-        canvas.drawLine(zeroX, trackY, thumbX, trackY, pActive)
+        val grad = trackGradientColors
+        if (grad != null && grad.size >= 2) {
+            pTrack.shader = LinearGradient(leftX, trackY, rightX, trackY, grad, null, Shader.TileMode.CLAMP)
+            pTrack.strokeWidth = 4.5f * d
+            canvas.drawLine(leftX, trackY, rightX, trackY, pTrack)
+            pTrack.shader = null
+            pTrack.strokeWidth = 2.2f * d
+            canvas.drawLine(zeroX, trackY - 5f * d, zeroX, trackY + 5f * d, pActive)
+        } else {
+            canvas.drawLine(leftX, trackY, rightX, trackY, pTrack)
+            canvas.drawLine(zeroX, trackY - 4f * d, zeroX, trackY + 4f * d, pTrack)
+            canvas.drawLine(zeroX, trackY, thumbX, trackY, pActive)
+        }
         // Hollow white Lightroom thumb ring
         val r = 10.5f * d
         canvas.drawCircle(thumbX, trackY, r, pThumbFill)

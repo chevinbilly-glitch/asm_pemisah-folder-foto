@@ -3,6 +3,7 @@ package com.angleshootmedia.pemisahfoto
 import android.Manifest
 import android.app.ActivityManager
 import android.app.DatePickerDialog
+import android.app.Dialog
 import android.app.TimePickerDialog
 import android.content.ContentValues
 import android.content.Context
@@ -10,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Typeface
@@ -37,6 +39,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -931,7 +934,7 @@ class MainActivity : AppCompatActivity() {
             background = roundBg(gold, 14f, gold, 1)
             setPadding(dp(11), dp(6), dp(11), dp(6))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) }
-            setOnClickListener { saveEditedFullRes() }
+            setOnClickListener { showLightroomExportDialog() }
         }
         detTop.addView(bBack)
         detTop.addView(spacer)
@@ -1013,7 +1016,7 @@ class MainActivity : AppCompatActivity() {
         edToolDrawer = ScrollView(this).apply {
             visibility = View.GONE
             setBackgroundColor(Color.parseColor("#141418"))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(238))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(146))
         }
         val drawerInner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1088,17 +1091,100 @@ class MainActivity : AppCompatActivity() {
         p1Preset.addView(spMode); p1Preset.addView(spPreset); p1Preset.addView(prBtnRow)
         edPanels[1] = p1Preset; drawerInner.addView(p1Preset)
 
-        // Panel 2: Pangkas / Putar / Watermark / Batch
+        // Panel 2: Pangkas (Lightroom Aspek & Geometri + Watermark)
         val p2Crop = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        p2Crop.addView(sectionTitle("PANGKAS, PUTAR & WATERMARK"))
+        val cropTabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(6)) }
+        val aspekWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val geoWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        var tvTabAspek: TextView? = null
+        var tvTabGeo: TextView? = null
+        var lnAspek: View? = null
+        var lnGeo: View? = null
+        fun setCropSubTab(isGeo: Boolean) {
+            aspekWrap.visibility = if (isGeo) View.GONE else View.VISIBLE
+            geoWrap.visibility = if (isGeo) View.VISIBLE else View.GONE
+            tvTabAspek?.setTextColor(if (isGeo) textMuted else Color.WHITE)
+            tvTabGeo?.setTextColor(if (isGeo) Color.WHITE else textMuted)
+            lnAspek?.visibility = if (isGeo) View.INVISIBLE else View.VISIBLE
+            lnGeo?.visibility = if (isGeo) View.VISIBLE else View.INVISIBLE
+        }
+        fun makeCropTab(title: String, isGeo: Boolean): LinearLayout {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(110), ViewGroup.LayoutParams.WRAP_CONTENT)
+                setOnClickListener { setCropSubTab(isGeo) }
+            }
+            val tv = TextView(this).apply {
+                text = title; textSize = 13f; setTextColor(if (isGeo) textMuted else Color.WHITE)
+                gravity = Gravity.CENTER; setPadding(dp(8), dp(4), dp(8), dp(6))
+            }
+            val ul = View(this).apply {
+                setBackgroundColor(Color.WHITE)
+                visibility = if (isGeo) View.INVISIBLE else View.VISIBLE
+                layoutParams = LinearLayout.LayoutParams(dp(72), dp(2))
+            }
+            if (isGeo) { tvTabGeo = tv; lnGeo = ul } else { tvTabAspek = tv; lnAspek = ul }
+            box.addView(tv); box.addView(ul)
+            return box
+        }
+        cropTabRow.addView(makeCropTab("Aspek", false))
+        cropTabRow.addView(makeCropTab("Geometri", true))
+        p2Crop.addView(cropTabRow)
+
+        val ratioScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(0, dp(2), 0, dp(6)) }
+        val ratioRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val ratioLabels = arrayOf("Versi Asli", "1:1 IG", "4:5 IG", "9:16 TikTok", "16:9", "3:2", "4:3")
+        val ratioBtns = Array<TextView?>(ratioLabels.size) { null }
+        fun refreshRatioBtns() {
+            for (ri in ratioBtns.indices) {
+                val act = (edParams.aspectRatioIdx == ri)
+                ratioBtns[ri]?.background = roundBg(if (act) Color.parseColor("#2A2A34") else Color.parseColor("#18181F"), 10f, if (act) Color.WHITE else Color.parseColor("#3E404C"), 1)
+                ratioBtns[ri]?.setTextColor(if (act) Color.WHITE else textMuted)
+            }
+        }
+        for (ri in ratioLabels.indices) {
+            val idx = ri
+            val rb = TextView(this).apply {
+                text = ratioLabels[ri]; textSize = 11f; gravity = Gravity.CENTER
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    edParams.aspectRatioIdx = idx; refreshRatioBtns(); markCurrentEdited(); saveEdState(); scheduleEditorPreview(true)
+                }
+            }
+            ratioBtns[ri] = rb; ratioRow.addView(rb)
+        }
+        refreshRatioBtns()
+        ratioScroll.addView(ratioRow)
+        aspekWrap.addView(ratioScroll)
+        aspekWrap.addView(makeEdSlider("Luruskan (Sudut)", "strDeg", -45, 45, isDegree = true) { edParams.straightenDeg = it.toFloat(); markCurrentEdited() })
+        val rotRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(2), 0, dp(6)) }
+        rotRow.addView(makeSmallBtn("PUTAR 90°") { edParams.rotationDeg = (edParams.rotationDeg + 90f) % 360f; markCurrentEdited(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
+        rotRow.addView(makeSmallBtn("BALIK H") { edParams.flipH = !edParams.flipH; markCurrentEdited(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
+        rotRow.addView(makeSmallBtn("BALIK V") { edParams.flipV = !edParams.flipV; markCurrentEdited(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
+        rotRow.addView(makeSmallBtn("RESET") { edParams.aspectRatioIdx = 0; edParams.straightenDeg = 0f; edParams.rotationDeg = 0f; edParams.flipH = false; edParams.flipV = false; refreshRatioBtns(); syncSlidersFromParams(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(36), 1f))
+        aspekWrap.addView(rotRow)
         val etWm = makeInput("Teks watermark (contoh: @angleshoot.media)", InputType.TYPE_CLASS_TEXT)
-        p2Crop.addView(etWm)
+        aspekWrap.addView(etWm)
         val wmRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        wmRow.addView(makeSmallBtn("TERAPKAN WM") { edParams.watermarkText = etWm.text.toString(); markCurrentEdited(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
-        wmRow.addView(makeSmallBtn("PUTAR 90°") { edParams.rotationDeg = (edParams.rotationDeg + 90f) % 360f; markCurrentEdited(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
-        wmRow.addView(makeSmallBtn("RESET ALL") { edParams.reset(); syncSlidersFromParams(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(38), 1f))
-        p2Crop.addView(wmRow)
-        p2Crop.addView(makeBtn("TEMPEL EDIT KE SEMUA FOTO", true) { applyTemplateToAllGallery() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply { topMargin = dp(8) })
+        wmRow.addView(makeSmallBtn("TERAPKAN WM") { edParams.watermarkText = etWm.text.toString(); markCurrentEdited(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
+        wmRow.addView(makeSmallBtn("TEMPEL SEMUA") { applyTemplateToAllGallery() }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
+        wmRow.addView(makeSmallBtn("RESET ALL") { edParams.reset(); refreshRatioBtns(); syncSlidersFromParams(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(36), 1f))
+        aspekWrap.addView(wmRow)
+        p2Crop.addView(aspekWrap)
+
+        val geoPresetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(2), 0, dp(6)) }
+        geoPresetRow.addView(makeSmallBtn("Otomatis") { edParams.geoVert = 0; edParams.geoHoriz = 0; edParams.straightenDeg = 0f; edParams.geoScale = 104; syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        geoPresetRow.addView(makeSmallBtn("Level") { edParams.straightenDeg = 0f; edParams.geoHoriz = 0; syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        geoPresetRow.addView(makeSmallBtn("Vertikal") { edParams.geoVert = 12; edParams.geoScale = 108; syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        geoPresetRow.addView(makeSmallBtn("Penuh") { edParams.geoVert = 8; edParams.geoHoriz = 6; edParams.geoScale = 110; syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        geoPresetRow.addView(makeSmallBtn("Reset") { edParams.geoVert = 0; edParams.geoHoriz = 0; edParams.geoDistort = 0; edParams.geoScale = 100; edParams.straightenDeg = 0f; syncSlidersFromParams(); saveEdState(); scheduleEditorPreview(true) }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        geoWrap.addView(geoPresetRow)
+        geoWrap.addView(makeEdSlider("Vertikal", "geoV", -50, 50) { edParams.geoVert = it; markCurrentEdited() })
+        geoWrap.addView(makeEdSlider("Horizontal", "geoH", -50, 50) { edParams.geoHoriz = it; markCurrentEdited() })
+        geoWrap.addView(makeEdSlider("Distorsi", "geoD", -50, 50) { edParams.geoDistort = it; markCurrentEdited() })
+        geoWrap.addView(makeEdSlider("Skala", "geoS", 50, 150, defaultV = 100) { edParams.geoScale = it; markCurrentEdited() })
+        p2Crop.addView(geoWrap)
         edPanels[2] = p2Crop; drawerInner.addView(p2Crop)
 
         // Panel 3: Cahaya (Lightroom exact: top-right "Kurva" pill + Pencahayaan, Kontras, Sorotan, Bayangan, Rona Putih, Hitam)
@@ -1127,12 +1213,13 @@ class MainActivity : AppCompatActivity() {
         lightTopRow.addView(bKurvaToggle)
         p3Light.addView(lightTopRow)
 
-        lightSlidersWrap.addView(makeEdSlider("Pencahayaan", "exp", -100, 100, isExposure = true) { edParams.exposure = it; markCurrentEdited() })
-        lightSlidersWrap.addView(makeEdSlider("Kontras", "con", -100, 100) { edParams.contrast = it; markCurrentEdited() })
-        lightSlidersWrap.addView(makeEdSlider("Sorotan", "hi", -100, 100) { edParams.highlights = it; markCurrentEdited() })
-        lightSlidersWrap.addView(makeEdSlider("Bayangan", "sh", -100, 100) { edParams.shadows = it; markCurrentEdited() })
-        lightSlidersWrap.addView(makeEdSlider("Rona Putih", "wh", -100, 100) { edParams.whites = it; markCurrentEdited() })
-        lightSlidersWrap.addView(makeEdSlider("Hitam", "bl", -100, 100) { edParams.blacks = it; markCurrentEdited() })
+        val toneGrad = intArrayOf(Color.parseColor("#2A2C34"), Color.parseColor("#767A88"), Color.parseColor("#E4E6EE"))
+        lightSlidersWrap.addView(makeEdSlider("Pencahayaan", "exp", -100, 100, isExposure = true, gradient = toneGrad) { edParams.exposure = it; markCurrentEdited() })
+        lightSlidersWrap.addView(makeEdSlider("Kontras", "con", -100, 100, gradient = toneGrad) { edParams.contrast = it; markCurrentEdited() })
+        lightSlidersWrap.addView(makeEdSlider("Sorotan", "hi", -100, 100, gradient = toneGrad) { edParams.highlights = it; markCurrentEdited() })
+        lightSlidersWrap.addView(makeEdSlider("Bayangan", "sh", -100, 100, gradient = toneGrad) { edParams.shadows = it; markCurrentEdited() })
+        lightSlidersWrap.addView(makeEdSlider("Rona Putih", "wh", -100, 100, gradient = toneGrad) { edParams.whites = it; markCurrentEdited() })
+        lightSlidersWrap.addView(makeEdSlider("Hitam", "bl", -100, 100, gradient = toneGrad) { edParams.blacks = it; markCurrentEdited() })
         p3Light.addView(lightSlidersWrap)
 
         val chRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1201,28 +1288,47 @@ class MainActivity : AppCompatActivity() {
         colorTopRow.addView(bHslPill); colorTopRow.addView(bGradPill)
         p4Color.addView(colorTopRow)
 
-        colorBaseWrap.addView(makeEdSlider("Temperatur", "tmp", -100, 100) { edParams.temp = it; markCurrentEdited() })
-        colorBaseWrap.addView(makeEdSlider("Corak", "tnt", -100, 100) { edParams.tint = it; markCurrentEdited() })
-        colorBaseWrap.addView(makeEdSlider("Vibrance", "vib", -100, 100) { edParams.vibrance = it; markCurrentEdited() })
-        colorBaseWrap.addView(makeEdSlider("Kejenuhan", "sat", -100, 100) { edParams.saturation = it; markCurrentEdited() })
+        colorBaseWrap.addView(makeEdSlider("Temperatur", "tmp", -100, 100, gradient = intArrayOf(Color.parseColor("#2563EB"), Color.parseColor("#636878"), Color.parseColor("#F59E0B"))) { edParams.temp = it; markCurrentEdited() })
+        colorBaseWrap.addView(makeEdSlider("Corak", "tnt", -100, 100, gradient = intArrayOf(Color.parseColor("#22C55E"), Color.parseColor("#636878"), Color.parseColor("#EC4899"))) { edParams.tint = it; markCurrentEdited() })
+        val rainbowGrad = intArrayOf(Color.parseColor("#545864"), Color.parseColor("#EF4444"), Color.parseColor("#FACC15"), Color.parseColor("#22C55E"), Color.parseColor("#38BDF8"), Color.parseColor("#A855F7"))
+        colorBaseWrap.addView(makeEdSlider("Vibrance", "vib", -100, 100, gradient = rainbowGrad) { edParams.vibrance = it; markCurrentEdited() })
+        colorBaseWrap.addView(makeEdSlider("Kejenuhan", "sat", -100, 100, gradient = rainbowGrad) { edParams.saturation = it; markCurrentEdited() })
         p4Color.addView(colorBaseWrap)
 
-        val spHsl = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, PresetCatalog.HSL_NAMES)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                    edHslActive = pos
-                    edSliders["hslH"]?.value = edParams.hslHue[pos]
-                    edSliders["hslS"]?.value = edParams.hslSat[pos]
-                    edSliders["hslL"]?.value = edParams.hslLum[pos]
-                }
-                override fun onNothingSelected(p: AdapterView<*>?) {}
-            }
+        val hslColors = intArrayOf(
+            Color.parseColor("#EF4444"), Color.parseColor("#F97316"), Color.parseColor("#EAB308"), Color.parseColor("#22C55E"),
+            Color.parseColor("#06B6D4"), Color.parseColor("#3B82F6"), Color.parseColor("#8B5CF6"), Color.parseColor("#EC4899")
+        )
+        val hslDotRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(dp(4), dp(4), dp(4), dp(8))
         }
-        colorHslWrap.addView(spHsl)
+        val hslDots = Array<View?>(8) { null }
+        fun updateHslChannelUi(pos: Int) {
+            edHslActive = pos
+            val prevC = hslColors[(pos + 7) % 8]
+            val curC = hslColors[pos]
+            val nextC = hslColors[(pos + 1) % 8]
+            for (ci in 0..7) {
+                val active = (ci == pos)
+                hslDots[ci]?.background = roundBg(hslColors[ci], 14f, if (active) Color.WHITE else Color.TRANSPARENT, if (active) 2 else 0)
+            }
+            edSliders["hslH"]?.apply { trackGradientColors = intArrayOf(prevC, curC, nextC); value = edParams.hslHue[pos] }
+            edSliders["hslS"]?.apply { trackGradientColors = intArrayOf(Color.parseColor("#525560"), curC); value = edParams.hslSat[pos] }
+            edSliders["hslL"]?.apply { trackGradientColors = intArrayOf(Color.parseColor("#1A1A20"), curC, Color.parseColor("#F5F6FA")); value = edParams.hslLum[pos] }
+        }
+        for (ci in 0..7) {
+            val idx = ci
+            val dot = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { setMargins(dp(5), 0, dp(5), 0) }
+                setOnClickListener { updateHslChannelUi(idx) }
+            }
+            hslDots[ci] = dot; hslDotRow.addView(dot)
+        }
+        colorHslWrap.addView(hslDotRow)
         colorHslWrap.addView(makeEdSlider("Rona (Hue)", "hslH", -100, 100) { edParams.hslHue[edHslActive] = it; markCurrentEdited() })
         colorHslWrap.addView(makeEdSlider("Kejenuhan", "hslS", -100, 100) { edParams.hslSat[edHslActive] = it; markCurrentEdited() })
         colorHslWrap.addView(makeEdSlider("Luminans", "hslL", -100, 100) { edParams.hslLum[edHslActive] = it; markCurrentEdited() })
+        updateHslChannelUi(0)
         p4Color.addView(colorHslWrap)
 
         val cgRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1408,7 +1514,9 @@ class MainActivity : AppCompatActivity() {
         dst.cgShdHue = src.cgShdHue; dst.cgShdSat = src.cgShdSat; dst.cgShdLum = src.cgShdLum
         dst.cgHiHue = src.cgHiHue; dst.cgHiSat = src.cgHiSat; dst.cgHiLum = src.cgHiLum
         dst.cgBlending = src.cgBlending; dst.cgBalance = src.cgBalance
-        dst.rotationDeg = src.rotationDeg; dst.watermarkText = src.watermarkText
+        dst.rotationDeg = src.rotationDeg; dst.aspectRatioIdx = src.aspectRatioIdx; dst.straightenDeg = src.straightenDeg
+        dst.flipH = src.flipH; dst.flipV = src.flipV; dst.geoVert = src.geoVert; dst.geoHoriz = src.geoHoriz
+        dst.geoScale = src.geoScale; dst.geoDistort = src.geoDistort; dst.watermarkText = src.watermarkText
     }
 
     private fun markCurrentEdited() {
@@ -1835,13 +1943,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun makeEdSlider(label: String, key: String, minV: Int, maxV: Int, defaultV: Int = 0, isExposure: Boolean = false, onChange: (Int) -> Unit): View {
+    private fun makeEdSlider(label: String, key: String, minV: Int, maxV: Int, defaultV: Int = 0, isExposure: Boolean = false, isDegree: Boolean = false, gradient: IntArray? = null, onChange: (Int) -> Unit): View {
         val sl = LightroomSliderView(this).apply {
             this.label = label
             this.minVal = minV
             this.maxVal = maxV
             this.defaultVal = defaultV
             this.isExposureFormat = isExposure
+            this.isDegreeFormat = isDegree
+            this.trackGradientColors = gradient
             this.value = defaultV
             onValueChanged = { v -> onChange(v); scheduleEditorPreview(false) }
             onValueCommitted = { v -> onChange(v); scheduleEditorPreview(true) }
@@ -1876,6 +1986,11 @@ class MainActivity : AppCompatActivity() {
         edSliders["cgSL"]?.value = edParams.cgShdLum
         edSliders["cgHL"]?.value = edParams.cgHiLum
         edSliders["cgBal"]?.value = edParams.cgBalance
+        edSliders["strDeg"]?.value = edParams.straightenDeg.roundToInt()
+        edSliders["geoV"]?.value = edParams.geoVert
+        edSliders["geoH"]?.value = edParams.geoHoriz
+        edSliders["geoD"]?.value = edParams.geoDistort
+        edSliders["geoS"]?.value = edParams.geoScale
         curveView?.points = getActiveCurveList().toMutableList(); curveView?.invalidate()
         cgMidWheel?.apply { hueDeg = edParams.cgMidHue; satPct = edParams.cgMidSat; invalidate() }
         cgShdWheel?.apply { hueDeg = edParams.cgShdHue; satPct = edParams.cgShdSat; invalidate() }
@@ -1886,10 +2001,10 @@ class MainActivity : AppCompatActivity() {
         edUri = uri
         uiScope.launch {
             val pair = withContext(Dispatchers.IO) {
-                val full = decodeScaled(uri, 1600) ?: return@withContext null
+                val full = decodeScaled(uri, 2400) ?: return@withContext null
                 val maxSide = max(full.width, full.height)
-                val drag = if (maxSide > 720) {
-                    val scale = 720f / maxSide
+                val drag = if (maxSide > 540) {
+                    val scale = 540f / maxSide
                     Bitmap.createScaledBitmap(full, max(1, (full.width * scale).roundToInt()), max(1, (full.height * scale).roundToInt()), true)
                 } else full
                 full to drag
@@ -1912,7 +2027,7 @@ class MainActivity : AppCompatActivity() {
         edRenderJob?.cancel()
         val snapshot = edParams.deepCopy()
         edRenderJob = uiScope.launch {
-            if (!finalPass) delay(90)
+            if (!finalPass) delay(25)
             val edited = withContext(Dispatchers.Default) { PhotoEngine.applyEdits(src, snapshot) }
             edEditPreview = edited
             if (!edShowBefore) ivEdPreview?.setImageBitmap(edited)
@@ -1939,28 +2054,380 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this).setTitle("Info & Detail EXIF").setMessage(info).setPositiveButton("TUTUP", null).show()
     }
 
-    private fun saveEditedFullRes() {
+    private fun showLightroomExportDialog() {
         val uri = edUri ?: run { toast("Pilih foto dulu."); return }
-        toast("Menyimpan resolusi tinggi ke Pictures/AS_Media...")
+        val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val bgModal = Color.parseColor("#141418")
+        val lineCol = Color.parseColor("#2A2A32")
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(bgModal)
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+
+        // Export options state (remembered in prefs)
+        var fmtIdx = prefs.getInt("exp_fmt", 0)         // 0=JPG, 1=PNG, 2=WEBP
+        var dimIdx = prefs.getInt("exp_dim", 0)         // 0=4096, 1=2048, 2=1600, 3=1080
+        var qualIdx = prefs.getInt("exp_qual", 0)       // 0=100%, 1=90%, 2=80%, 3=70%, 4=60%
+        var incWm = prefs.getBoolean("exp_wm", edParams.watermarkText.isNotBlank())
+        var incBorder = prefs.getBoolean("exp_border", false)
+        var incMeta = prefs.getBoolean("exp_meta", true)
+        var incCamInfo = prefs.getBoolean("exp_cam", true)
+        var incLocInfo = prefs.getBoolean("exp_loc", false)
+        var nameIdx = prefs.getInt("exp_name", 0)       // 0=Versi Asli, 1=AS_Media_Tanggal, 2=Nama Kustom
+        var customPrefix = prefs.getString("exp_prefix", "AS_Media") ?: "AS_Media"
+        var sharpIdx = prefs.getInt("exp_sharp", 0)     // 0=Tidak Ada, 1=Rendah, 2=Standar, 3=Tinggi
+        var colorSpaceIdx = prefs.getInt("exp_cs", 0)   // 0=sRGB, 1=Display P3
+
+        val fmtNames = arrayOf("JPG", "PNG", "WEBP")
+        val dimNames = arrayOf("Dimensi Terbesar yang Tersedia", "Kecil (2048 px)", "Media Sosial (1600 px)", "Ringan (1080 px)")
+        val dimValues = intArrayOf(4096, 2048, 1600, 1080)
+        val qualNames = arrayOf("100%", "90%", "80%", "70%", "60%")
+        val qualValues = intArrayOf(100, 90, 80, 70, 60)
+        val namingNames = arrayOf("Versi Asli", "AS_Media + Tanggal", "Nama Kustom")
+        val sharpNames = arrayOf("Tidak Ada", "Layar - Rendah", "Layar - Standar", "Layar - Tinggi")
+        val csNames = arrayOf("sRGB", "Display P3")
+
+        fun makeLrDivider(): View = View(this).apply {
+            setBackgroundColor(lineCol)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                topMargin = dp(14); bottomMargin = dp(14)
+            }
+        }
+
+        fun makeLrDropdown(label: String, options: Array<String>, curIdx: Int, onPick: (Int) -> Unit): LinearLayout {
+            val wrap = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) }
+            }
+            wrap.addView(TextView(this).apply {
+                text = label; setTextColor(textMuted); textSize = 12f
+                setPadding(0, 0, 0, dp(6))
+            })
+            var chosen = curIdx
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                background = roundBg(Color.parseColor("#0C0C10"), 8f, Color.parseColor("#484A56"), 1)
+                setPadding(dp(14), dp(13), dp(14), dp(13))
+            }
+            val tvVal = TextView(this).apply {
+                text = options[chosen.coerceIn(0, options.lastIndex)]
+                setTextColor(textPri); textSize = 14f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val tvArr = TextView(this).apply { text = "▾"; setTextColor(textPri); textSize = 16f }
+            box.addView(tvVal); box.addView(tvArr)
+            box.setOnClickListener {
+                AlertDialog.Builder(this)
+                    .setTitle(label)
+                    .setSingleChoiceItems(options, chosen) { ad, which ->
+                        chosen = which
+                        tvVal.text = options[which]
+                        onPick(which)
+                        ad.dismiss()
+                    }
+                    .show()
+            }
+            wrap.addView(box)
+            return wrap
+        }
+
+        fun makeLrSwitchRow(title: String, checked: Boolean, indentDp: Int = 0, onToggle: (Boolean) -> Unit): LinearLayout {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(indentDp), dp(10), 0, dp(10))
+            }
+            val tv = TextView(this).apply {
+                text = title; setTextColor(textPri); textSize = 14f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val sw = Switch(this).apply {
+                isChecked = checked
+                setOnCheckedChangeListener { _, isChecked -> onToggle(isChecked) }
+            }
+            row.addView(tv); row.addView(sw)
+            return row
+        }
+
+        val pageMain = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        val pageMore = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+
+        // ---------- PAGE 1: Ekspor sebagai... (1) ----------
+        val top1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#1C1C22"))
+            setPadding(dp(12), dp(14), dp(12), dp(14))
+        }
+        val bClose1 = TextView(this).apply {
+            text = "✕"; setTextColor(textPri); textSize = 20f; setPadding(dp(8), dp(4), dp(16), dp(4))
+            setOnClickListener { dlg.dismiss() }
+        }
+        val tvTitle1 = TextView(this).apply {
+            text = "Ekspor sebagai... (1)"; setTextColor(textPri); textSize = 16.5f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val bConfirmExport = TextView(this).apply {
+            text = "✓"; setTextColor(Color.WHITE); textSize = 22f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(14), dp(4), dp(8), dp(4))
+        }
+        top1.addView(bClose1); top1.addView(tvTitle1); top1.addView(bConfirmExport)
+        pageMain.addView(top1)
+
+        val sv1 = ScrollView(this).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+        val col1 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(16), dp(18), dp(24)) }
+
+        val hdrRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(14))
+        }
+        hdrRow1.addView(TextView(this).apply {
+            text = "Pengaturan"; setTextColor(textMuted); textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        hdrRow1.addView(TextView(this).apply { text = "AS_Media Pro"; setTextColor(gold); textSize = 12f; typeface = Typeface.DEFAULT_BOLD })
+        col1.addView(hdrRow1)
+
+        var tvExamplePath: TextView? = null
+        fun updateExamplePath() {
+            val ext = when (fmtIdx) { 1 -> "png"; 2 -> "webp"; else -> "jpg" }
+            val sampleName = when (nameIdx) {
+                0 -> "IMG_ASLI.$ext"
+                1 -> "AS_Media_20261229.$ext"
+                else -> "${customPrefix.ifBlank { "AS_Media" }}_001.$ext"
+            }
+            tvExamplePath?.text = "Contoh   /storage/emulated/0/Pictures/AS_Media/$sampleName"
+        }
+
+        col1.addView(makeLrDropdown("Jenis File", fmtNames, fmtIdx) { fmtIdx = it; updateExamplePath() })
+        col1.addView(makeLrDropdown("Dimensi", dimNames, dimIdx) { dimIdx = it })
+        col1.addView(makeLrDropdown("Kualitas", qualNames, qualIdx) { qualIdx = it })
+        col1.addView(makeLrDivider())
+
+        val etWmExport = makeInput("Teks Watermark (contoh: @angleshoot.media)", InputType.TYPE_CLASS_TEXT).apply {
+            setText(edParams.watermarkText.ifBlank { prefs.getString("last_wm_text", "") ?: "" })
+            visibility = if (incWm) View.VISIBLE else View.GONE
+        }
+        col1.addView(makeLrSwitchRow("Sertakan Watermark", incWm) { on ->
+            incWm = on
+            etWmExport.visibility = if (on) View.VISIBLE else View.GONE
+        })
+        col1.addView(etWmExport)
+        col1.addView(makeLrDivider())
+        col1.addView(makeLrSwitchRow("Sertakan Tepi", incBorder) { incBorder = it })
+        col1.addView(makeLrDivider())
+
+        val moreRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+            setOnClickListener {
+                pageMain.visibility = View.GONE
+                pageMore.visibility = View.VISIBLE
+            }
+        }
+        moreRow.addView(TextView(this).apply {
+            text = "Opsi Lainnya"; setTextColor(textPri); textSize = 14.5f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        moreRow.addView(TextView(this).apply { text = "›"; setTextColor(textPri); textSize = 22f })
+        col1.addView(moreRow)
+
+        sv1.addView(col1)
+        pageMain.addView(sv1)
+
+        // ---------- PAGE 2: Opsi Lainnya ----------
+        val top2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#1C1C22"))
+            setPadding(dp(12), dp(14), dp(12), dp(14))
+        }
+        top2.addView(TextView(this).apply {
+            text = "←"; setTextColor(textPri); textSize = 22f; setPadding(dp(8), dp(4), dp(16), dp(4))
+            setOnClickListener {
+                pageMore.visibility = View.GONE
+                pageMain.visibility = View.VISIBLE
+            }
+        })
+        top2.addView(TextView(this).apply { text = "Opsi Lainnya"; setTextColor(textPri); textSize = 16.5f })
+        pageMore.addView(top2)
+
+        val sv2 = ScrollView(this).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+        val col2 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(14), dp(18), dp(24)) }
+
+        col2.addView(makeLrSwitchRow("Sertakan Metadata", incMeta) { incMeta = it })
+        col2.addView(makeLrSwitchRow("Kamera & Info Mentah Kamera", incCamInfo, indentDp = 14) { incCamInfo = it })
+        col2.addView(makeLrSwitchRow("Info Lokasi", incLocInfo, indentDp = 14) { incLocInfo = it })
+        col2.addView(TextView(this).apply {
+            text = "Info hak cipta selalu disertakan"
+            setTextColor(textMuted); textSize = 12f; setTypeface(null, Typeface.ITALIC)
+            setPadding(dp(14), dp(6), 0, dp(4))
+        })
+        col2.addView(makeLrDivider())
+
+        val etCustomPref = makeInput("Awalan nama file kustom", InputType.TYPE_CLASS_TEXT).apply {
+            setText(customPrefix)
+            visibility = if (nameIdx == 2) View.VISIBLE else View.GONE
+        }
+        col2.addView(makeLrDropdown("Penamaan File", namingNames, nameIdx) { idx ->
+            nameIdx = idx
+            etCustomPref.visibility = if (idx == 2) View.VISIBLE else View.GONE
+            updateExamplePath()
+        })
+        col2.addView(etCustomPref)
+        tvExamplePath = TextView(this).apply {
+            setTextColor(textMuted); textSize = 11.5f; setTypeface(null, Typeface.ITALIC)
+            setPadding(0, 0, 0, dp(4))
+        }
+        updateExamplePath()
+        col2.addView(tvExamplePath)
+        col2.addView(makeLrDivider())
+
+        col2.addView(makeLrDropdown("Penajaman Keluaran", sharpNames, sharpIdx) { sharpIdx = it })
+        col2.addView(makeLrDivider())
+        col2.addView(makeLrDropdown("Ruang Warna", csNames, colorSpaceIdx) { colorSpaceIdx = it })
+
+        sv2.addView(col2)
+        pageMore.addView(sv2)
+
+        bConfirmExport.setOnClickListener {
+            customPrefix = etCustomPref.text.toString().trim().ifBlank { "AS_Media" }
+            val wmTxt = if (incWm) etWmExport.text.toString().trim() else ""
+            prefs.edit()
+                .putInt("exp_fmt", fmtIdx).putInt("exp_dim", dimIdx).putInt("exp_qual", qualIdx)
+                .putBoolean("exp_wm", incWm).putBoolean("exp_border", incBorder)
+                .putBoolean("exp_meta", incMeta).putBoolean("exp_cam", incCamInfo).putBoolean("exp_loc", incLocInfo)
+                .putInt("exp_name", nameIdx).putString("exp_prefix", customPrefix)
+                .putInt("exp_sharp", sharpIdx).putInt("exp_cs", colorSpaceIdx)
+                .putString("last_wm_text", etWmExport.text.toString().trim())
+                .apply()
+            dlg.dismiss()
+            saveEditedWithOptions(
+                uri = uri,
+                fmtIdx = fmtIdx,
+                maxDim = dimValues[dimIdx],
+                quality = qualValues[qualIdx],
+                wmText = wmTxt,
+                addBorder = incBorder,
+                includeMeta = incMeta,
+                includeCam = incCamInfo,
+                includeLoc = incLocInfo,
+                nameIdx = nameIdx,
+                customPrefix = customPrefix,
+                outputSharpIdx = sharpIdx
+            )
+        }
+
+        root.addView(pageMain)
+        root.addView(pageMore)
+        dlg.setContentView(root)
+        dlg.show()
+    }
+
+    private fun saveEditedWithOptions(
+        uri: Uri,
+        fmtIdx: Int,
+        maxDim: Int,
+        quality: Int,
+        wmText: String,
+        addBorder: Boolean,
+        includeMeta: Boolean,
+        includeCam: Boolean,
+        includeLoc: Boolean,
+        nameIdx: Int,
+        customPrefix: String,
+        outputSharpIdx: Int
+    ) {
+        val ext = when (fmtIdx) { 1 -> "png"; 2 -> "webp"; else -> "jpg" }
+        val mime = when (fmtIdx) { 1 -> "image/png"; 2 -> "image/webp"; else -> "image/jpeg" }
+        val compressFmt = when (fmtIdx) {
+            1 -> Bitmap.CompressFormat.PNG
+            2 -> Bitmap.CompressFormat.WEBP
+            else -> Bitmap.CompressFormat.JPEG
+        }
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val baseName = when (nameIdx) {
+            0 -> "AS_Media_Orig_$ts"
+            1 -> "AS_Media_$ts"
+            else -> "${customPrefix.replace(Regex("[^a-zA-Z0-9_-]"), "_")}_$ts"
+        }
+        toast("Mengekspor $baseName.$ext (${quality}%)...")
         uiScope.launch {
             val ok = withContext(Dispatchers.IO) {
                 try {
-                    val full = decodeScaled(uri, 4096) ?: return@withContext false
-                    val outBmp = PhotoEngine.applyEdits(full, edParams)
+                    val full = decodeScaled(uri, maxDim) ?: return@withContext false
+                    val pCopy = edParams.deepCopy()
+                    pCopy.watermarkText = wmText
+                    val sharpBoost = when (outputSharpIdx) { 1 -> 12; 2 -> 24; 3 -> 38; else -> 0 }
+                    pCopy.sharpness = (pCopy.sharpness + sharpBoost).coerceAtMost(100)
+                    var outBmp = PhotoEngine.applyEdits(full, pCopy)
+                    full.recycle()
+
+                    if (addBorder) {
+                        val pad = max(24, (min(outBmp.width, outBmp.height) * 0.045f).roundToInt())
+                        val framed = Bitmap.createBitmap(outBmp.width + pad * 2, outBmp.height + pad * 2, Bitmap.Config.ARGB_8888)
+                        val c = Canvas(framed)
+                        c.drawColor(Color.WHITE)
+                        c.drawBitmap(outBmp, pad.toFloat(), pad.toFloat(), null)
+                        outBmp.recycle()
+                        outBmp = framed
+                    }
+
                     val cv = ContentValues().apply {
-                        put(MediaStore.Images.Media.DISPLAY_NAME, "AS_Media_${System.currentTimeMillis()}.jpg")
-                        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                        put(MediaStore.Images.Media.DISPLAY_NAME, "$baseName.$ext")
+                        put(MediaStore.Images.Media.MIME_TYPE, mime)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/AS_Media")
                         }
                     }
-                    val target = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: return@withContext false
-                    contentResolver.openOutputStream(target)?.use { outBmp.compress(Bitmap.CompressFormat.JPEG, 94, it) }
-                    full.recycle(); outBmp.recycle()
+                    val target = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: run {
+                        outBmp.recycle(); return@withContext false
+                    }
+                    contentResolver.openOutputStream(target)?.use { outBmp.compress(compressFmt, quality, it) }
+                    outBmp.recycle()
+
+                    // Copy EXIF camera metadata if JPG & requested
+                    if (fmtIdx == 0 && includeMeta) {
+                        try {
+                            val srcExif = contentResolver.openInputStream(uri)?.use { ExifInterface(it) }
+                            if (srcExif != null) {
+                                contentResolver.openFileDescriptor(target, "rw")?.use { pfd ->
+                                    val dstExif = ExifInterface(pfd.fileDescriptor)
+                                    val camTags = arrayOf(
+                                        ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL, ExifInterface.TAG_LENS_MODEL,
+                                        ExifInterface.TAG_EXPOSURE_TIME, ExifInterface.TAG_F_NUMBER,
+                                        ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, ExifInterface.TAG_FOCAL_LENGTH,
+                                        ExifInterface.TAG_DATETIME_ORIGINAL
+                                    )
+                                    if (includeCam) {
+                                        for (t in camTags) {
+                                            srcExif.getAttribute(t)?.let { dstExif.setAttribute(t, it) }
+                                        }
+                                    }
+                                    if (includeLoc) {
+                                        val gpsTags = arrayOf(
+                                            ExifInterface.TAG_GPS_LATITUDE, ExifInterface.TAG_GPS_LATITUDE_REF,
+                                            ExifInterface.TAG_GPS_LONGITUDE, ExifInterface.TAG_GPS_LONGITUDE_REF
+                                        )
+                                        for (t in gpsTags) {
+                                            srcExif.getAttribute(t)?.let { dstExif.setAttribute(t, it) }
+                                        }
+                                    }
+                                    dstExif.setAttribute(ExifInterface.TAG_COPYRIGHT, "AS_Media")
+                                    dstExif.saveAttributes()
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
                     true
                 } catch (_: Exception) { false }
             }
-            toast(if (ok) "Berhasil disimpan ke Galeri (Pictures/AS_Media)!" else "Gagal menyimpan foto.")
+            toast(if (ok) "Berhasil diekspor ke Pictures/AS_Media ($baseName.$ext)!" else "Gagal mengekspor foto.")
         }
     }
 
