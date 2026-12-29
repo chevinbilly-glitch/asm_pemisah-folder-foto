@@ -160,8 +160,8 @@ class MainActivity : AppCompatActivity() {
     private var edDragPreview: Bitmap? = null
     private var edEditPreview: Bitmap? = null
     private var edMaskView: MaskPaintView? = null
-    private var edMaskExp = 0
-    private var edMaskWarm = 0
+    private val edMaskAdj = MaskAdjust()
+    private val edMaskSliders = mutableListOf<LightroomSliderView>()
     private var edBrushSize = 56f
     private var edShowBefore = false
     private val edParams = EditParams()
@@ -183,8 +183,16 @@ class MainActivity : AppCompatActivity() {
     private var edRemoveAiGen = false
     private var edRemoveDetectObj = false
     private val edSliders = mutableMapOf<String, LightroomSliderView>()
-    private val edHistory = mutableListOf<Pair<String, EditParams>>()
+    private data class EdHistoryEntry(
+        val label: String,
+        val params: EditParams,
+        val maskAdj: MaskAdjust = MaskAdjust(),
+        val imageSnapPath: String? = null
+    )
+    private val edHistory = mutableListOf<EdHistoryEntry>()
     private var edHistoryIdx = -1
+    private var edCurSnapPath: String? = null
+    private var edHistSnapSeq = 0
     private val edRecentPresets = mutableListOf<Int>()
     private var edRecentRow: LinearLayout? = null
     private var onWatermarkFilePicked: ((String) -> Unit)? = null
@@ -1043,6 +1051,19 @@ class MainActivity : AppCompatActivity() {
         edMaskView = MaskPaintView(this).apply {
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            imageRectProvider = { ivEdPreview?.getDisplayImageRect() }
+            onLiveMaskChanged = {
+                if (edActiveMain == 4 && edMaskAdj.isActive()) {
+                    scheduleEditorPreview(false)
+                }
+            }
+            onStrokeDone = {
+                if (edActiveMain == 4) {
+                    if (edMaskAdj.isActive()) scheduleInstantThenCrisp()
+                } else if (edActiveMain == 5 && hasStrokes()) {
+                    applyRemoveObjectAction(useOnlineApi = edRemoveAiGen)
+                }
+            }
         }
         tvHoldBadge = TextView(this).apply {
             text = "ASLI (BEFORE)"
@@ -1083,7 +1104,9 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(38), dp(36)).apply { bottomMargin = dp(8) }
             setOnClickListener {
                 val mv = edMaskView ?: return@setOnClickListener
-                mv.showOverlay = !mv.showOverlay; mv.invalidate()
+                mv.showOverlay = !mv.showOverlay
+                mv.hideRedWhileAdjusting = false
+                mv.invalidate()
                 toast(if (mv.showOverlay) "Overlay merah Mask aktif" else "Overlay merah Mask disembunyikan")
             }
         }
@@ -1094,6 +1117,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val mv = edMaskView ?: return@setOnClickListener
                 mv.invertMask = !mv.invertMask; mv.invalidate()
+                if (edMaskAdj.isActive()) scheduleInstantThenCrisp()
                 toast(if (mv.invertMask) "Mask dibalik (Invert)" else "Mask normal")
             }
         }
@@ -1101,7 +1125,12 @@ class MainActivity : AppCompatActivity() {
             text = "🗑"; setTextColor(danger); textSize = 16f; gravity = Gravity.CENTER
             background = roundBg(Color.parseColor("#2A2A34"), 10f, Color.parseColor("#484A56"), 1)
             layoutParams = LinearLayout.LayoutParams(dp(38), dp(36))
-            setOnClickListener { edMaskView?.clearAll(); toast("Mask dihapus") }
+            setOnClickListener {
+                edMaskView?.clearAll()
+                resetMaskAdjustments()
+                scheduleInstantThenCrisp()
+                toast("Mask dihapus")
+            }
         }
         edMaskDock!!.addView(bMaskAdd); edMaskDock!!.addView(bMaskEye); edMaskDock!!.addView(bMaskInv); edMaskDock!!.addView(bMaskDel)
 
@@ -1524,7 +1553,7 @@ class MainActivity : AppCompatActivity() {
         p6Detail.addView(makeEdSlider("Noise Warna", "nrC", 0, 100) { edParams.nrColor = it; markCurrentEdited() })
         edPanels[6] = p6Detail; drawerInner.addView(p6Detail)
 
-        // Panel 7: Masking (Lightroom exact: Cahaya | Warna | Kuas + ✕ Masking ✓)
+        // Panel 7: Masking (Lightroom live real-time: Cahaya | Warna | Kuas — auto-apply, auto-hide red overlay on slide)
         val p7Mask = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         val maskSubRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(4)) }
         val mLightWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1553,40 +1582,86 @@ class MainActivity : AppCompatActivity() {
         setMaskSub(0)
         p7Mask.addView(maskSubRow)
 
-        mLightWrap.addView(LightroomSliderView(this).apply {
-            label = "Pencahayaan"; minVal = -80; maxVal = 80; defaultVal = 0; value = 0; isExposureFormat = true
-            trackGradientColors = toneGrad
-            onValueChanged = { v -> edMaskExp = v }
-        })
-        mColorWrap.addView(LightroomSliderView(this).apply {
-            label = "Temperatur"; minVal = -80; maxVal = 80; defaultVal = 0; value = 0
-            trackGradientColors = intArrayOf(Color.parseColor("#2563EB"), Color.parseColor("#636878"), Color.parseColor("#F59E0B"))
-            onValueChanged = { v -> edMaskWarm = v }
+        fun makeMaskSlider(
+            lbl: String, minV: Int, maxV: Int, defV: Int,
+            grad: IntArray? = null, isExp: Boolean = false,
+            onSet: (Int) -> Unit
+        ): LightroomSliderView {
+            val sl = LightroomSliderView(this).apply {
+                label = lbl; minVal = minV; maxVal = maxV; defaultVal = defV; value = defV
+                isExposureFormat = isExp
+                trackGradientColors = grad
+                onValueChanged = { v ->
+                    onSet(v)
+                    // Auto-hide red transparent overlay when adjusting sliders, leaving only crisp guide lines!
+                    edMaskView?.let { mv ->
+                        if (!mv.hideRedWhileAdjusting) {
+                            mv.hideRedWhileAdjusting = true
+                            mv.invalidate()
+                        }
+                    }
+                    markCurrentEdited()
+                    scheduleEditorPreview(false)
+                }
+                onValueCommitted = { v ->
+                    onSet(v)
+                    pushEdHistory("Mask $lbl $v")
+                    scheduleEditorPreview(true)
+                }
+            }
+            edMaskSliders.add(sl)
+            return sl
+        }
+
+        val mToneGrad = intArrayOf(Color.parseColor("#1C1D24"), Color.parseColor("#7A7D8A"), Color.parseColor("#F4F5F8"))
+        val mTempGrad = intArrayOf(Color.parseColor("#2563EB"), Color.parseColor("#636878"), Color.parseColor("#F59E0B"))
+        val mTintGrad = intArrayOf(Color.parseColor("#22C55E"), Color.parseColor("#636878"), Color.parseColor("#EC4899"))
+        val mSatGrad = intArrayOf(Color.parseColor("#525560"), Color.parseColor("#F59E0B"), Color.parseColor("#EF4444"))
+
+        // Cahaya (live)
+        mLightWrap.addView(makeMaskSlider("Pencahayaan", -100, 100, 0, mToneGrad, true) { edMaskAdj.exposure = it })
+        mLightWrap.addView(makeMaskSlider("Kontras", -100, 100, 0, mToneGrad) { edMaskAdj.contrast = it })
+        mLightWrap.addView(makeMaskSlider("Highlight", -100, 100, 0, mToneGrad) { edMaskAdj.highlights = it })
+        mLightWrap.addView(makeMaskSlider("Bayangan", -100, 100, 0, mToneGrad) { edMaskAdj.shadows = it })
+
+        // Warna (live)
+        mColorWrap.addView(makeMaskSlider("Temperatur", -100, 100, 0, mTempGrad) { edMaskAdj.temp = it })
+        mColorWrap.addView(makeMaskSlider("Corak", -100, 100, 0, mTintGrad) { edMaskAdj.tint = it })
+        mColorWrap.addView(makeMaskSlider("Kejenuhan", -100, 100, 0, mSatGrad) { edMaskAdj.saturation = it })
+
+        // Kuas (Ukuran + Bulu/Feather gradasi seperti Lightroom!)
+        mBrushWrap.addView(LightroomSliderView(this).apply {
+            label = "Ukuran Kuas"; minVal = 14; maxVal = 150; defaultVal = 56; value = 56
+            onValueChanged = { v -> edBrushSize = v.toFloat(); edMaskView?.brushSizePx = edBrushSize }
         })
         mBrushWrap.addView(LightroomSliderView(this).apply {
-            label = "Ukuran Kuas"; minVal = 18; maxVal = 140; defaultVal = 56; value = 56
-            onValueChanged = { v -> edBrushSize = v.toFloat(); edMaskView?.brushSizePx = edBrushSize }
+            label = "Bulu (Gradasi Kuas)"; minVal = 0; maxVal = 100; defaultVal = 65; value = 65
+            onValueChanged = { v -> edMaskView?.featherPct = v; edMaskView?.invalidate() }
+            onValueCommitted = { v -> edMaskView?.featherPct = v; if (edMaskAdj.isActive()) scheduleInstantThenCrisp() }
         })
         val mBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(2), 0, dp(2)) }
         mBtnRow.addView(makeSmallBtn("+ MASK") { showCreateMaskSheet() }, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(4) })
-        mBtnRow.addView(makeSmallBtn("KUAS") { edMaskView?.maskMode = 0; edMaskView?.eraseMode = false; toast("Kuas aktif") }, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(4) })
-        mBtnRow.addView(makeSmallBtn("HAPUS") { edMaskView?.eraseMode = true; toast("Penghapus aktif") }, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(4) })
+        mBtnRow.addView(makeSmallBtn("KUAS") { edMaskView?.maskMode = 0; edMaskView?.eraseMode = false; edMaskView?.hideRedWhileAdjusting = false; edMaskView?.invalidate(); toast("Kuas gradasi aktif") }, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(4) })
+        mBtnRow.addView(makeSmallBtn("HAPUS") { edMaskView?.eraseMode = true; edMaskView?.hideRedWhileAdjusting = false; edMaskView?.invalidate(); toast("Penghapus kuas aktif") }, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(4) })
         mBtnRow.addView(makeSmallBtn("UNDO") { edMaskView?.undo() }, LinearLayout.LayoutParams(0, dp(32), 1f))
         mBrushWrap.addView(mBtnRow)
         p7Mask.addView(mLightWrap); p7Mask.addView(mColorWrap); p7Mask.addView(mBrushWrap)
 
-        val maskFoot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(6), dp(4), 0) }
+        // Clean auto-apply status footer (no ✕ / ✓ buttons needed!)
+        val maskFoot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(4), dp(4), 0) }
         maskFoot.addView(TextView(this).apply {
-            text = "✕"; setTextColor(textPri); textSize = 18f; setPadding(dp(10), dp(4), dp(14), dp(4))
-            setOnClickListener { edMaskView?.clearAll(); toggleMainEdTool(4) }
-        })
-        maskFoot.addView(TextView(this).apply {
-            text = "Masking"; setTextColor(textPri); textSize = 13.5f; gravity = Gravity.CENTER
+            text = "Masking • Otomatis diterapkan saat digeser"
+            setTextColor(textMuted); textSize = 11f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         maskFoot.addView(TextView(this).apply {
-            text = "✓"; setTextColor(Color.WHITE); textSize = 20f; typeface = Typeface.DEFAULT_BOLD; setPadding(dp(14), dp(4), dp(10), dp(4))
-            setOnClickListener { applySelectiveMaskAction() }
+            text = "Reset"; setTextColor(gold); textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(4), dp(6), dp(4))
+            setOnClickListener {
+                resetMaskAdjustments()
+                scheduleInstantThenCrisp()
+                toast("Pengaturan Mask direset")
+            }
         })
         p7Mask.addView(maskFoot)
         edPanels[7] = p7Mask; drawerInner.addView(p7Mask)
@@ -1656,7 +1731,7 @@ class MainActivity : AppCompatActivity() {
         remPolesWrap.addView(polTop)
         val polBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(4)) }
         polBtns.addView(makeSmallBtn("Segarkan") { edMaskView?.clearAll(); toast("Kuas disegarkan") }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
-        polBtns.addView(makeSmallBtn("Undo") { edMaskView?.undo() }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
+        polBtns.addView(makeSmallBtn("Undo") { if (edMaskView?.hasStrokes() == true) edMaskView?.undo() else undoEdStep() }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
         polBtns.addView(makeSmallBtn("Pulihkan") { restoreOriginalPhotoFile() }, LinearLayout.LayoutParams(0, dp(36), 1f))
         remPolesWrap.addView(polBtns)
 
@@ -1932,7 +2007,26 @@ class MainActivity : AppCompatActivity() {
         edBottomChromeRef?.visibility = if (edCleanMode) View.GONE else View.VISIBLE
     }
 
+    private fun resetMaskAdjustments() {
+        edMaskAdj.reset()
+        syncMaskSlidersFromAdj()
+    }
+
+    private fun syncMaskSlidersFromAdj() {
+        val vals = intArrayOf(
+            edMaskAdj.exposure, edMaskAdj.contrast, edMaskAdj.highlights, edMaskAdj.shadows,
+            edMaskAdj.temp, edMaskAdj.tint, edMaskAdj.saturation
+        )
+        for (i in edMaskSliders.indices) {
+            if (i < vals.size) edMaskSliders[i].value = vals[i]
+        }
+    }
+
     private fun toggleMainEdTool(idx: Int) {
+        val leavingMask = (edActiveMain == 4 && idx != 4)
+        if (leavingMask && edMaskView?.hasStrokes() == true && edMaskAdj.isActive()) {
+            bakeActiveMaskSilently()
+        }
         if (edActiveMain == idx) {
             edActiveMain = -1
         } else {
@@ -2112,19 +2206,67 @@ class MainActivity : AppCompatActivity() {
         dlg.show()
     }
 
-    private fun pushEdHistory(label: String) {
+    private fun saveHistorySnapshot(uri: Uri?): String? {
+        if (uri == null || uri.scheme != "file") return edCurSnapPath
+        val srcFile = uri.path?.let { java.io.File(it) } ?: return edCurSnapPath
+        if (!srcFile.exists()) return edCurSnapPath
+        return try {
+            val dir = java.io.File(cacheDir, "ed_hist").apply { if (!exists()) mkdirs() }
+            edHistSnapSeq++
+            val dst = java.io.File(dir, "snap_${srcFile.name.hashCode()}_${edHistSnapSeq}.jpg")
+            srcFile.copyTo(dst, overwrite = true)
+            edCurSnapPath = dst.absolutePath
+            dst.absolutePath
+        } catch (_: Exception) { edCurSnapPath }
+    }
+
+    private fun pushEdHistory(label: String, snapPath: String? = edCurSnapPath) {
         while (edHistory.size > edHistoryIdx + 1) edHistory.removeAt(edHistory.lastIndex)
-        edHistory.add(label to edParams.deepCopy())
+        edHistory.add(EdHistoryEntry(label, edParams.deepCopy(), edMaskAdj.copyState(), snapPath))
         if (edHistory.size > 40) edHistory.removeAt(0)
         edHistoryIdx = edHistory.lastIndex
+    }
+
+    private fun restoreHistoryEntry(entry: EdHistoryEntry, prefix: String) {
+        applyParamsInto(entry.params, edParams)
+        edMaskAdj.exposure = entry.maskAdj.exposure
+        edMaskAdj.contrast = entry.maskAdj.contrast
+        edMaskAdj.highlights = entry.maskAdj.highlights
+        edMaskAdj.shadows = entry.maskAdj.shadows
+        edMaskAdj.temp = entry.maskAdj.temp
+        edMaskAdj.tint = entry.maskAdj.tint
+        edMaskAdj.saturation = entry.maskAdj.saturation
+        syncSlidersFromParams()
+        syncMaskSlidersFromAdj()
+        markCurrentEdited()
+        saveEdState()
+
+        val uri = edUri
+        val targetSnap = entry.imageSnapPath
+        if (uri != null && uri.scheme == "file" && targetSnap != null && targetSnap != edCurSnapPath) {
+            val snapFile = java.io.File(targetSnap)
+            val photoFile = uri.path?.let { java.io.File(it) }
+            if (snapFile.exists() && photoFile != null) {
+                try {
+                    snapFile.copyTo(photoFile, overwrite = true)
+                    edCurSnapPath = targetSnap
+                    loadEditorPhoto(uri)
+                    toast("$prefix: ${entry.label}")
+                    return
+                } catch (_: Exception) {}
+            }
+        }
+        scheduleInstantThenCrisp()
+        toast("$prefix: ${entry.label}")
     }
 
     private fun undoEdStep() {
         if (edHistoryIdx > 0) {
             edHistoryIdx--
-            applyParamsInto(edHistory[edHistoryIdx].second, edParams)
-            syncSlidersFromParams(); markCurrentEdited(); saveEdState(); scheduleInstantThenCrisp()
-            toast("Undo: ${edHistory[edHistoryIdx].first}")
+            restoreHistoryEntry(edHistory[edHistoryIdx], "Undo")
+        } else if (edActiveMain == 4 && edMaskView?.hasStrokes() == true) {
+            edMaskView?.undo()
+            toast("Undo sapuan kuas Mask")
         } else {
             toast("Sudah di langkah paling awal.")
         }
@@ -2133,9 +2275,7 @@ class MainActivity : AppCompatActivity() {
     private fun redoEdStep() {
         if (edHistoryIdx in 0 until edHistory.lastIndex) {
             edHistoryIdx++
-            applyParamsInto(edHistory[edHistoryIdx].second, edParams)
-            syncSlidersFromParams(); markCurrentEdited(); saveEdState(); scheduleInstantThenCrisp()
-            toast("Redo: ${edHistory[edHistoryIdx].first}")
+            restoreHistoryEntry(edHistory[edHistoryIdx], "Redo")
         } else {
             toast("Sudah di langkah terbaru.")
         }
@@ -2148,7 +2288,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             background = roundBg(Color.parseColor("#1E1E24"), 14f, Color.parseColor("#3E404C"), 1)
             setPadding(dp(18), dp(14), dp(18), dp(14))
-            minimumWidth = dp(210)
+            minimumWidth = dp(220)
         }
         val urRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(12)) }
         val bU = TextView(this).apply {
@@ -2173,25 +2313,38 @@ class MainActivity : AppCompatActivity() {
             addView(TextView(this@MainActivity).apply { text = title; textSize = 14.5f; setTextColor(textPri) })
             setOnClickListener { dlg.dismiss(); onTap() }
         }
-        card.addView(makePopRow("↺", "Reset") {
+        card.addView(makePopRow("↺", "Reset Semua") {
             edParams.reset()
+            edMaskView?.clearAll()
+            resetMaskAdjustments()
+            val uri = edUri
+            if (uri != null && uri.scheme == "file") {
+                val f = uri.path?.let { java.io.File(it) }
+                val bak = f?.let { java.io.File(it.parentFile, "${it.name}.orig") }
+                if (f != null && bak != null && bak.exists()) {
+                    bak.copyTo(f, overwrite = true)
+                    val snap = saveHistorySnapshot(uri)
+                    pushEdHistory("Reset Semua", snap)
+                    syncSlidersFromParams(); saveEdState(); loadEditorPhoto(uri)
+                    toast("Foto & semua pengaturan dikembalikan ke asli.")
+                    return@makePopRow
+                }
+            }
             pushEdHistory("Reset Semua")
             syncSlidersFromParams(); saveEdState(); scheduleInstantThenCrisp()
             toast("Semua pengaturan direset.")
         })
         card.addView(makePopRow("🕒", "Versi / Riwayat (${edHistory.size})") {
             if (edHistory.isEmpty()) { toast("Belum ada riwayat edit."); return@makePopRow }
-            val labels = edHistory.mapIndexed { idx, pair ->
+            val labels = edHistory.mapIndexed { idx, entry ->
                 val mark = if (idx == edHistoryIdx) "● " else "   "
-                "$mark${idx + 1}. ${pair.first}"
+                "$mark${idx + 1}. ${entry.label}"
             }.toTypedArray()
             AlertDialog.Builder(this)
                 .setTitle("Riwayat & Versi Edit")
                 .setItems(labels) { _, which ->
                     edHistoryIdx = which
-                    applyParamsInto(edHistory[which].second, edParams)
-                    syncSlidersFromParams(); markCurrentEdited(); saveEdState(); scheduleInstantThenCrisp()
-                    toast("Kembali ke langkah ${which + 1}: ${edHistory[which].first}")
+                    restoreHistoryEntry(edHistory[which], "Langkah ${which + 1}")
                 }
                 .setNegativeButton("TUTUP", null)
                 .show()
@@ -2255,7 +2408,10 @@ class MainActivity : AppCompatActivity() {
         val saved = edPhotoParams[uri]
         if (saved != null) applyParamsInto(saved, edParams) else edParams.reset()
         edHistory.clear()
-        edHistory.add("Versi Awal" to edParams.deepCopy())
+        edMaskView?.clearAll()
+        resetMaskAdjustments()
+        val initSnap = saveHistorySnapshot(uri)
+        edHistory.add(EdHistoryEntry("Versi Awal", edParams.deepCopy(), MaskAdjust(), initSnap))
         edHistoryIdx = 0
         syncSlidersFromParams()
         loadEditorPhoto(uri)
@@ -2301,32 +2457,34 @@ class MainActivity : AppCompatActivity() {
         return f
     }
 
-    private fun applySelectiveMaskAction() {
+    private fun bakeActiveMaskSilently() {
         val mv = edMaskView ?: return
-        val uri = edUri ?: run { toast("Pilih foto dulu."); return }
-        if (!mv.hasStrokes()) { toast("Sapu jari pada area foto dulu untuk membuat Mask."); return }
-        val expV = edMaskExp; val warmV = edMaskWarm
-        toast("Menerapkan Mask selektif...")
+        val uri = edUri ?: return
+        if (!mv.hasStrokes() || !edMaskAdj.isActive()) return
+        val adjCopy = edMaskAdj.copyState()
+        val maskSnapshot = mv.renderMaskBitmap(1200, 1200, blackWhiteForApi = false)
+        mv.clearAll()
+        resetMaskAdjustments()
         uiScope.launch {
             val ok = withContext(Dispatchers.IO) {
                 try {
                     val f = backupOriginalFileIfNeeded(uri) ?: return@withContext false
-                    val src = decodeScaled(uri, 1600) ?: return@withContext false
-                    val maskBmp = mv.renderMaskBitmap(src.width, src.height, blackWhiteForApi = false)
-                    val res = EditorStore.applySelectiveMask(src, maskBmp, expV, warmV)
+                    val src = decodeScaled(uri, 2400) ?: return@withContext false
+                    val res = EditorStore.applySelectiveMaskPro(src, maskSnapshot, adjCopy)
                     f.outputStream().use { res.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                    src.recycle(); maskBmp.recycle(); res.recycle()
+                    src.recycle(); maskSnapshot.recycle(); res.recycle()
                     true
-                } catch (_: Exception) { false }
+                } catch (_: Exception) {
+                    maskSnapshot.recycle()
+                    false
+                }
             }
             if (ok) {
-                mv.clearAll()
+                val snap = saveHistorySnapshot(uri)
+                pushEdHistory("Mask Diterapkan", snap)
                 markCurrentEdited()
                 saveEdState()
                 loadEditorPhoto(uri)
-                toast("Mask selektif berhasil diterapkan!")
-            } else {
-                toast("Gagal menerapkan Mask.")
             }
         }
     }
@@ -2337,20 +2495,22 @@ class MainActivity : AppCompatActivity() {
         if (!mv.hasStrokes()) { toast("Sapu jari pada objek yang ingin dihapus."); return }
         val apiKey = prefs.getString("ai_api_key", "")?.trim() ?: ""
         if (useOnlineApi && apiKey.isEmpty()) {
-            toast("Isi API Key BYOK dulu di tab 05 SETELAN.")
+            toast("Isi API Key BYOK dulu di tab 05 SETELAN (atau matikan AI Generatif untuk mode Offline).")
             return
         }
-        toast(if (useOnlineApi) "Menghapus objek via AI API..." else "Menghapus objek offline...")
+        val modeNow = edRemoveModeIdx
+        val modeName = when (modeNow) { 1 -> "Healing"; 2 -> "Kloning"; else -> "Hapus" }
+        toast(if (useOnlineApi) "Menghapus objek via AI API..." else "Memproses $modeName objek...")
         uiScope.launch {
             val ok = withContext(Dispatchers.IO) {
                 try {
                     val f = backupOriginalFileIfNeeded(uri) ?: return@withContext false
-                    val src = decodeScaled(uri, if (useOnlineApi) 1400 else 1080) ?: return@withContext false
+                    val src = decodeScaled(uri, if (useOnlineApi) 1400 else 1280) ?: return@withContext false
                     val maskBmp = mv.renderMaskBitmap(src.width, src.height, blackWhiteForApi = useOnlineApi)
                     val res = if (useOnlineApi) {
                         EditorStore.callClipdropCleanup(src, maskBmp, apiKey)
                     } else {
-                        EditorStore.localInpaint(src, maskBmp)
+                        EditorStore.proInpaint(src, maskBmp, modeNow)
                     }
                     src.recycle(); maskBmp.recycle()
                     if (res == null) return@withContext false
@@ -2361,12 +2521,14 @@ class MainActivity : AppCompatActivity() {
             }
             if (ok) {
                 mv.clearAll()
+                val snap = saveHistorySnapshot(uri)
+                pushEdHistory(if (useOnlineApi) "Hapus AI" else "$modeName Objek", snap)
                 markCurrentEdited()
                 saveEdState()
                 loadEditorPhoto(uri)
-                toast(if (useOnlineApi) "Objek dihapus via AI!" else "Objek dihapus (Offline)!")
+                toast(if (useOnlineApi) "Objek dihapus via AI!" else "$modeName selesai!")
             } else {
-                toast(if (useOnlineApi) "Gagal memanggil API. Cek koneksi & API Key." else "Gagal menghapus objek.")
+                toast(if (useOnlineApi) "Gagal memanggil API. Cek koneksi & API Key." else "Gagal memproses penghapusan.")
             }
         }
     }
@@ -2544,16 +2706,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyLiveMaskIfActive(baseBmp: Bitmap, maskBmp: Bitmap?, adj: MaskAdjust?): Bitmap {
+        if (maskBmp == null || adj == null || !adj.isActive()) return baseBmp
+        val masked = EditorStore.applySelectiveMaskPro(baseBmp, maskBmp, adj)
+        baseBmp.recycle()
+        return masked
+    }
+
     private fun scheduleEditorPreview(finalPass: Boolean = false) {
         val src = (if (finalPass) edOrigPreview else edDragPreview) ?: edOrigPreview ?: return
         val myGen = edRenderGen.incrementAndGet()
         edRenderJob?.cancel()
         val snapshot = edParams.deepCopy()
+        val mv = edMaskView
+        val useMask = (edActiveMain == 4 && mv != null && mv.hasStrokes() && edMaskAdj.isActive())
+        val maskSnap = if (useMask) mv!!.renderMaskBitmap(src.width, src.height, false) else null
+        val maskAdjSnap = if (useMask) edMaskAdj.copyState() else null
         edRenderJob = uiScope.launch {
-            if (!finalPass) delay(20)
-            if (edRenderGen.get() != myGen) return@launch
+            if (!finalPass) delay(16)
+            if (edRenderGen.get() != myGen) { maskSnap?.recycle(); return@launch }
             val edited = withContext(Dispatchers.Default) {
-                PhotoEngine.applyEdits(src, snapshot) { edRenderGen.get() != myGen }
+                val base = PhotoEngine.applyEdits(src, snapshot) { edRenderGen.get() != myGen }
+                val res = applyLiveMaskIfActive(base, maskSnap, maskAdjSnap)
+                maskSnap?.recycle()
+                res
             }
             if (edRenderGen.get() != myGen) {
                 edited.recycle()
@@ -2570,16 +2746,27 @@ class MainActivity : AppCompatActivity() {
         val myGen = edRenderGen.incrementAndGet()
         edRenderJob?.cancel()
         val snapshot = edParams.deepCopy()
+        val mv = edMaskView
+        val useMask = (edActiveMain == 4 && mv != null && mv.hasStrokes() && edMaskAdj.isActive())
+        val fastMask = if (useMask) mv!!.renderMaskBitmap(fastSrc.width, fastSrc.height, false) else null
+        val crispMask = if (useMask && crispSrc != fastSrc) mv!!.renderMaskBitmap(crispSrc.width, crispSrc.height, false) else null
+        val maskAdjSnap = if (useMask) edMaskAdj.copyState() else null
         edRenderJob = uiScope.launch {
             val fast = withContext(Dispatchers.Default) {
-                PhotoEngine.applyEdits(fastSrc, snapshot) { edRenderGen.get() != myGen }
+                val base = PhotoEngine.applyEdits(fastSrc, snapshot) { edRenderGen.get() != myGen }
+                val res = applyLiveMaskIfActive(base, fastMask, maskAdjSnap)
+                fastMask?.recycle()
+                res
             }
-            if (edRenderGen.get() != myGen) { fast.recycle(); return@launch }
+            if (edRenderGen.get() != myGen) { fast.recycle(); crispMask?.recycle(); return@launch }
             edEditPreview = fast
             if (!edShowBefore) ivEdPreview?.setImageBitmap(fast)
             if (crispSrc != fastSrc) {
                 val crisp = withContext(Dispatchers.Default) {
-                    PhotoEngine.applyEdits(crispSrc, snapshot) { edRenderGen.get() != myGen }
+                    val base = PhotoEngine.applyEdits(crispSrc, snapshot) { edRenderGen.get() != myGen }
+                    val res = applyLiveMaskIfActive(base, crispMask, maskAdjSnap)
+                    crispMask?.recycle()
+                    res
                 }
                 if (edRenderGen.get() != myGen) { crisp.recycle(); return@launch }
                 edEditPreview = crisp

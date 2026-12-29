@@ -6,6 +6,9 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.PorterDuffXfermode
+import android.graphics.PorterDuff
+import android.graphics.BlurMaskFilter
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.RectF
@@ -345,6 +348,13 @@ class ZoomImageView(context: Context) : ImageView(context) {
         fitToView()
     }
 
+    fun getDisplayImageRect(): RectF? {
+        val d = drawable ?: return null
+        val rect = RectF(0f, 0f, d.intrinsicWidth.toFloat(), d.intrinsicHeight.toFloat())
+        drawMatrix.mapRect(rect)
+        return rect
+    }
+
     override fun setImageBitmap(bm: Bitmap?) {
         val prevW = lastBmpW
         val prevH = lastBmpH
@@ -495,22 +505,35 @@ class ZoomImageView(context: Context) : ImageView(context) {
 
 
 class MaskPaintView(context: Context) : View(context) {
-    private data class Stroke(val path: Path, val widthPx: Float, val isErase: Boolean)
+    private data class Stroke(val path: Path, val widthPx: Float, val featherPct: Int, val isErase: Boolean)
     private val strokes = mutableListOf<Stroke>()
     private var curPath: Path? = null
+    private val dens = resources.displayMetrics.density
+
     var brushSizePx: Float = 56f
+    var featherPct: Int = 65
     var eraseMode: Boolean = false
     var showOverlay: Boolean = true
+    var hideRedWhileAdjusting: Boolean = false
     var invertMask: Boolean = false
     // 0=Brush, 1=LinearGrad, 2=RadialGrad, 3=Subject, 4=Sky, 5=Background
     var maskMode: Int = 0
-    var gradStartY: Float = 0.65f
-    var gradEndY: Float = 0.95f
+
+    // Coordinates normalized 0..1 relative to displayed image rect
+    var gradStartY: Float = 0.45f
+    var gradEndY: Float = 0.85f
     var radCx: Float = 0.5f
     var radCy: Float = 0.5f
-    var radR: Float = 0.32f
-    var overlayColor: Int = Color.argb(120, 239, 68, 68)
+    var radR: Float = 0.34f
+
+    var overlayColor: Int = Color.argb(128, 236, 48, 86)
+    var imageRectProvider: (() -> RectF?)? = null
+    var onLiveMaskChanged: (() -> Unit)? = null
     var onStrokeDone: (() -> Unit)? = null
+
+    private var dragHandle: Int = 0 // Linear: 1=top, 2=mid(move all), 3=bot | Radial: 1=center, 2=resize
+    private var lastTouchNormY: Float = 0f
+    private var lastLiveFireMs: Long = 0L
 
     private val pDraw = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -521,103 +544,245 @@ class MaskPaintView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-        color = Color.argb(160, 20, 20, 26)
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
     }
     private val pGuide = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        strokeWidth = 3f
+        color = Color.argb(235, 255, 255, 255)
+        strokeWidth = 1.6f * dens
         style = Paint.Style.STROKE
     }
-    private val pDotFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2589FF"); style = Paint.Style.FILL }
+    private val pGuideShadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(120, 0, 0, 0)
+        strokeWidth = 3.2f * dens
+        style = Paint.Style.STROKE
+    }
+    private val pDotBlue = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#2589FF")
+        style = Paint.Style.FILL
+    }
+    private val pDotWhite = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
     private val pGrad = Paint(Paint.ANTI_ALIAS_FLAG)
 
+    init {
+        setLayerType(LAYER_TYPE_SOFTWARE, null)
+    }
+
+    private fun activeRect(): RectF {
+        val r = imageRectProvider?.invoke()
+        return if (r != null && r.width() > 20f && r.height() > 20f) r else RectF(0f, 0f, width.toFloat(), height.toFloat())
+    }
+
     fun hasStrokes(): Boolean = strokes.isNotEmpty() || maskMode != 0
-    fun undo() { if (strokes.isNotEmpty()) { strokes.removeAt(strokes.lastIndex); invalidate() } }
-    fun clearAll() { strokes.clear(); curPath = null; maskMode = 0; invertMask = false; invalidate() }
+    fun undo() {
+        if (strokes.isNotEmpty()) {
+            strokes.removeAt(strokes.lastIndex)
+            invalidate()
+            onStrokeDone?.invoke()
+        }
+    }
+    fun clearAll() {
+        strokes.clear()
+        curPath = null
+        maskMode = 0
+        invertMask = false
+        hideRedWhileAdjusting = false
+        invalidate()
+    }
 
     fun setAutoMaskMode(mode: Int) {
         maskMode = mode
-        strokes.clear(); curPath = null
+        strokes.clear()
+        curPath = null
+        hideRedWhileAdjusting = false
         when (mode) {
-            1 -> { gradStartY = 0.58f; gradEndY = 0.92f; invertMask = false }
+            1 -> { gradStartY = 0.42f; gradEndY = 0.84f; invertMask = false }
             2 -> { radCx = 0.5f; radCy = 0.5f; radR = 0.34f; invertMask = false }
-            3 -> { radCx = 0.5f; radCy = 0.48f; radR = 0.30f; invertMask = false }
-            4 -> { gradStartY = 0.38f; gradEndY = 0.02f; invertMask = false }
-            5 -> { radCx = 0.5f; radCy = 0.48f; radR = 0.30f; invertMask = true }
+            3 -> { radCx = 0.5f; radCy = 0.46f; radR = 0.30f; invertMask = false }
+            4 -> { gradStartY = 0.42f; gradEndY = 0.05f; invertMask = false }
+            5 -> { radCx = 0.5f; radCy = 0.46f; radR = 0.30f; invertMask = true }
         }
         invalidate()
+        onStrokeDone?.invoke()
+    }
+
+    private fun applyBrushBlur(paint: Paint, strokeW: Float, feather: Int) {
+        val blurR = (strokeW * 0.48f * (feather.coerceIn(0, 100) / 100f))
+        paint.maskFilter = if (blurR >= 1.5f) BlurMaskFilter(blurR, BlurMaskFilter.Blur.NORMAL) else null
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat(); val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
+        val rect = activeRect()
+        val drawRed = showOverlay && !hideRedWhileAdjusting
 
-        if (showOverlay) {
-            when (maskMode) {
-                1, 4 -> {
-                    val y0 = gradStartY * h; val y1 = gradEndY * h
-                    pGrad.shader = LinearGradient(0f, y0, 0f, y1, Color.TRANSPARENT, overlayColor, Shader.TileMode.CLAMP)
-                    canvas.drawRect(0f, 0f, w, h, pGrad)
+        when (maskMode) {
+            1, 4 -> {
+                val y0 = rect.top + gradStartY * rect.height()
+                val y1 = rect.top + gradEndY * rect.height()
+                val yMid = (y0 + y1) * 0.5f
+                if (drawRed) {
+                    val c0 = if (invertMask) overlayColor else Color.TRANSPARENT
+                    val c1 = if (invertMask) Color.TRANSPARENT else overlayColor
+                    pGrad.shader = LinearGradient(0f, y0, 0f, y1, c0, c1, Shader.TileMode.CLAMP)
+                    canvas.drawRect(rect, pGrad)
                     pGrad.shader = null
-                    canvas.drawLine(0f, y0, w, y0, pGuide)
-                    canvas.drawLine(0f, (y0 + y1) * 0.5f, w, (y0 + y1) * 0.5f, pGuide)
-                    canvas.drawLine(0f, y1, w, y1, pGuide)
-                    canvas.drawCircle(w * 0.5f, (y0 + y1) * 0.5f, 14f, pDotFill)
-                    canvas.drawCircle(w * 0.5f, (y0 + y1) * 0.5f, 14f, pGuide)
                 }
-                2, 3, 5 -> {
-                    val cx = radCx * w; val cy = radCy * h; val r = (radR * min(w, h)).coerceAtLeast(30f)
+                // Crisp Lightroom 3 guide lines (always visible even when red overlay auto-hides)
+                val xL = rect.left; val xR = rect.right; val xMid = rect.centerX()
+                for (yy in floatArrayOf(y0, yMid, y1)) {
+                    canvas.drawLine(xL, yy, xR, yy, pGuideShadow)
+                    canvas.drawLine(xL, yy, xR, yy, pGuide)
+                }
+                // Top & bottom small white handles
+                val smR = 6.5f * dens
+                canvas.drawCircle(xMid, y0, smR, pDotWhite)
+                canvas.drawCircle(xMid, y0, smR, pGuideShadow)
+                canvas.drawCircle(xMid, y1, smR, pDotWhite)
+                canvas.drawCircle(xMid, y1, smR, pGuideShadow)
+                // Center blue square/pill handle like Lightroom
+                val midR = 10.5f * dens
+                val box = RectF(xMid - midR, yMid - midR, xMid + midR, yMid + midR)
+                canvas.drawRoundRect(box, 4f * dens, 4f * dens, pDotBlue)
+                canvas.drawRoundRect(box, 4f * dens, 4f * dens, pGuide)
+            }
+            2, 3, 5 -> {
+                val cx = rect.left + radCx * rect.width()
+                val cy = rect.top + radCy * rect.height()
+                val r = (radR * min(rect.width(), rect.height())).coerceAtLeast(28f * dens)
+                if (drawRed) {
                     val cIn = if (invertMask) Color.TRANSPARENT else overlayColor
                     val cOut = if (invertMask) overlayColor else Color.TRANSPARENT
                     pGrad.shader = RadialGradient(cx, cy, r, cIn, cOut, Shader.TileMode.CLAMP)
-                    canvas.drawRect(0f, 0f, w, h, pGrad)
+                    canvas.drawRect(rect, pGrad)
                     pGrad.shader = null
-                    canvas.drawCircle(cx, cy, r, pGuide)
-                    canvas.drawCircle(cx, cy, 13f, pDotFill)
-                    canvas.drawCircle(cx, cy, 13f, pGuide)
                 }
-                else -> {
-                    for (st in strokes) {
-                        val pt = if (st.isErase) pErase else pDraw.apply { color = overlayColor }
-                        pt.strokeWidth = st.widthPx
-                        canvas.drawPath(st.path, pt)
-                    }
-                    curPath?.let { cp ->
-                        val pt = if (eraseMode) pErase else pDraw.apply { color = overlayColor }
-                        pt.strokeWidth = brushSizePx
-                        canvas.drawPath(cp, pt)
-                    }
+                canvas.drawCircle(cx, cy, r, pGuideShadow)
+                canvas.drawCircle(cx, cy, r, pGuide)
+                // Center move handle
+                canvas.drawCircle(cx, cy, 9.5f * dens, pDotBlue)
+                canvas.drawCircle(cx, cy, 9.5f * dens, pGuide)
+                // Right edge resize handle
+                canvas.drawCircle(cx + r, cy, 7f * dens, pDotWhite)
+                canvas.drawCircle(cx + r, cy, 7f * dens, pGuideShadow)
+            }
+            else -> {
+                if (!drawRed) return
+                val saveCount = canvas.saveLayer(rect, null)
+                for (st in strokes) {
+                    val pt = if (st.isErase) pErase else pDraw.apply { color = overlayColor }
+                    pt.strokeWidth = st.widthPx
+                    applyBrushBlur(pt, st.widthPx, st.featherPct)
+                    canvas.drawPath(st.path, pt)
                 }
+                curPath?.let { cp ->
+                    val pt = if (eraseMode) pErase else pDraw.apply { color = overlayColor }
+                    pt.strokeWidth = brushSizePx
+                    applyBrushBlur(pt, brushSizePx, featherPct)
+                    canvas.drawPath(cp, pt)
+                }
+                canvas.restoreToCount(saveCount)
             }
         }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         parent?.requestDisallowInterceptTouchEvent(true)
-        val w = width.toFloat().coerceAtLeast(1f)
-        val h = height.toFloat().coerceAtLeast(1f)
+        val rect = activeRect()
+        val rh = rect.height().coerceAtLeast(1f)
+        val rw = rect.width().coerceAtLeast(1f)
+
         if (maskMode == 1 || maskMode == 4) {
+            val y0 = rect.top + gradStartY * rh
+            val y1 = rect.top + gradEndY * rh
+            val yMid = (y0 + y1) * 0.5f
+            val ny = (event.y - rect.top) / rh
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { gradStartY = (event.y / h).coerceIn(0f, 1f); invalidate() }
-                MotionEvent.ACTION_MOVE -> { gradEndY = (event.y / h).coerceIn(0f, 1f); invalidate() }
-                MotionEvent.ACTION_UP -> { onStrokeDone?.invoke() }
-            }
-            return true
-        }
-        if (maskMode == 2 || maskMode == 3 || maskMode == 5) {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                    radCx = (event.x / w).coerceIn(0.05f, 0.95f)
-                    radCy = (event.y / h).coerceIn(0.05f, 0.95f)
+                MotionEvent.ACTION_DOWN -> {
+                    hideRedWhileAdjusting = false
+                    lastTouchNormY = ny
+                    val dMid = kotlin.math.abs(event.y - yMid)
+                    val dTop = kotlin.math.abs(event.y - y0)
+                    val dBot = kotlin.math.abs(event.y - y1)
+                    val tol = 32f * dens
+                    dragHandle = when {
+                        dMid <= tol && dMid <= dTop && dMid <= dBot -> 2
+                        dTop <= tol && dTop <= dBot -> 1
+                        dBot <= tol -> 3
+                        else -> 2
+                    }
                     invalidate()
                 }
-                MotionEvent.ACTION_UP -> { onStrokeDone?.invoke() }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = ny - lastTouchNormY
+                    lastTouchNormY = ny
+                    when (dragHandle) {
+                        1 -> gradStartY = ny.coerceIn(-0.15f, 1.15f)
+                        3 -> gradEndY = ny.coerceIn(-0.15f, 1.15f)
+                        else -> {
+                            gradStartY = (gradStartY + dy).coerceIn(-0.15f, 1.15f)
+                            gradEndY = (gradEndY + dy).coerceIn(-0.15f, 1.15f)
+                        }
+                    }
+                    invalidate()
+                    val now = System.currentTimeMillis()
+                    if (now - lastLiveFireMs > 55L) {
+                        lastLiveFireMs = now
+                        onLiveMaskChanged?.invoke()
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    dragHandle = 0
+                    invalidate()
+                    onStrokeDone?.invoke()
+                }
             }
             return true
         }
-        when (event.action) {
+
+        if (maskMode == 2 || maskMode == 3 || maskMode == 5) {
+            val cx = rect.left + radCx * rw
+            val cy = rect.top + radCy * rh
+            val r = (radR * min(rw, rh)).coerceAtLeast(28f * dens)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    hideRedWhileAdjusting = false
+                    val distEdge = hypot(event.x - (cx + r), event.y - cy)
+                    val distRing = kotlin.math.abs(hypot(event.x - cx, event.y - cy) - r)
+                    dragHandle = if (distEdge < 34f * dens || distRing < 24f * dens) 2 else 1
+                    invalidate()
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (dragHandle == 2) {
+                        val nr = hypot(event.x - cx, event.y - cy) / min(rw, rh).coerceAtLeast(1f)
+                        radR = nr.coerceIn(0.08f, 0.95f)
+                    } else {
+                        radCx = ((event.x - rect.left) / rw).coerceIn(0.02f, 0.98f)
+                        radCy = ((event.y - rect.top) / rh).coerceIn(0.02f, 0.98f)
+                    }
+                    invalidate()
+                    val now = System.currentTimeMillis()
+                    if (now - lastLiveFireMs > 55L) {
+                        lastLiveFireMs = now
+                        onLiveMaskChanged?.invoke()
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    dragHandle = 0
+                    invalidate()
+                    onStrokeDone?.invoke()
+                }
+            }
+            return true
+        }
+
+        when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                hideRedWhileAdjusting = false
                 curPath = Path().apply { moveTo(event.x, event.y) }
                 invalidate()
             }
@@ -626,7 +791,7 @@ class MaskPaintView(context: Context) : View(context) {
                 invalidate()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                curPath?.let { strokes.add(Stroke(it, brushSizePx, eraseMode)) }
+                curPath?.let { strokes.add(Stroke(it, brushSizePx, featherPct, eraseMode)) }
                 curPath = null
                 invalidate()
                 onStrokeDone?.invoke()
@@ -639,7 +804,7 @@ class MaskPaintView(context: Context) : View(context) {
         val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         if (blackWhiteForApi) c.drawColor(Color.BLACK) else c.drawColor(Color.TRANSPARENT)
-        val fg = if (blackWhiteForApi) Color.WHITE else Color.argb(255, 255, 255, 255)
+        val fg = Color.WHITE
         val bg = if (blackWhiteForApi) Color.BLACK else Color.TRANSPARENT
 
         when (maskMode) {
@@ -657,19 +822,37 @@ class MaskPaintView(context: Context) : View(context) {
                 c.drawRect(0f, 0f, targetW.toFloat(), targetH.toFloat(), p)
             }
             else -> {
-                val sx = targetW.toFloat() / width.coerceAtLeast(1)
-                val sy = targetH.toFloat() / height.coerceAtLeast(1)
+                val rect = activeRect()
+                val rw = rect.width().coerceAtLeast(1f)
+                val rh = rect.height().coerceAtLeast(1f)
+                val sx = targetW.toFloat() / rw
+                val sy = targetH.toFloat() / rh
+                c.save()
                 c.scale(sx, sy)
+                c.translate(-rect.left, -rect.top)
                 val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     style = Paint.Style.STROKE
                     strokeCap = Paint.Cap.ROUND
                     strokeJoin = Paint.Join.ROUND
                 }
                 for (st in strokes) {
-                    p.color = if (st.isErase) bg else fg
+                    if (st.isErase) {
+                        if (blackWhiteForApi) {
+                            p.xfermode = null
+                            p.color = Color.BLACK
+                        } else {
+                            p.xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+                            p.color = Color.TRANSPARENT
+                        }
+                    } else {
+                        p.xfermode = null
+                        p.color = fg
+                    }
                     p.strokeWidth = st.widthPx
+                    applyBrushBlur(p, st.widthPx, st.featherPct)
                     c.drawPath(st.path, p)
                 }
+                c.restore()
             }
         }
         return bmp

@@ -14,6 +14,25 @@ import java.net.URL
 import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
+import kotlin.math.sin
+import kotlin.math.pow
+import kotlin.math.cos
+import kotlin.math.abs
+
+data class MaskAdjust(
+    var exposure: Int = 0,
+    var contrast: Int = 0,
+    var highlights: Int = 0,
+    var shadows: Int = 0,
+    var temp: Int = 0,
+    var tint: Int = 0,
+    var saturation: Int = 0
+) {
+    fun isActive(): Boolean = exposure != 0 || contrast != 0 || highlights != 0 || shadows != 0 || temp != 0 || tint != 0 || saturation != 0
+    fun reset() { exposure = 0; contrast = 0; highlights = 0; shadows = 0; temp = 0; tint = 0; saturation = 0 }
+    fun copyState() = MaskAdjust(exposure, contrast, highlights, shadows, temp, tint, saturation)
+}
 
 object EditorStore {
     private const val STATE_FILE = "ed_state.json"
@@ -204,10 +223,14 @@ object EditorStore {
     }
 
     /**
-     * Fast offline local object/spot removal (multi-pass boundary diffusion inpainting).
-     * Works 100% offline with zero API key required.
+     * Professional offline object/spot removal engine:
+     * mode 0 = Hapus (Exemplar Patch-Match Texture Synthesis + Seamless Boundary Blend)
+     * mode 1 = Healing (High-Frequency Texture Transfer + Seamless Illumination Match)
+     * mode 2 = Kloning (Smart Adjacent Clean-Patch Clone with Feathered Edge)
      */
-    fun localInpaint(src: Bitmap, mask: Bitmap): Bitmap {
+    fun localInpaint(src: Bitmap, mask: Bitmap): Bitmap = proInpaint(src, mask, 0)
+
+    fun proInpaint(src: Bitmap, mask: Bitmap, mode: Int): Bitmap {
         val w = src.width; val h = src.height
         val scaledMask = if (mask.width != w || mask.height != h) Bitmap.createScaledBitmap(mask, w, h, true) else mask
         val out = src.copy(Bitmap.Config.ARGB_8888, true)
@@ -215,73 +238,401 @@ object EditorStore {
         val mpx = IntArray(w * h)
         out.getPixels(px, 0, w, 0, 0, w, h)
         scaledMask.getPixels(mpx, 0, w, 0, 0, w, h)
+        if (scaledMask != mask) scaledMask.recycle()
 
-        val isMasked = BooleanArray(w * h) { i -> ((mpx[i] ushr 24) and 0xFF) > 60 }
-        val rBuf = FloatArray(w * h) { ((px[it] shr 16) and 0xFF).toFloat() }
-        val gBuf = FloatArray(w * h) { ((px[it] shr 8) and 0xFF).toFloat() }
-        val bBuf = FloatArray(w * h) { (px[it] and 0xFF).toFloat() }
+        // Build binary mask & find bounding box
+        val rawMask = BooleanArray(w * h)
+        var minX = w; var maxX = -1; var minY = h; var maxY = -1
+        for (y in 0 until h) {
+            val off = y * w
+            for (x in 0 until w) {
+                val a = (mpx[off + x] ushr 24) and 0xFF
+                if (a > 36) {
+                    rawMask[off + x] = true
+                    if (x < minX) minX = x; if (x > maxX) maxX = x
+                    if (y < minY) minY = y; if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) return out
 
-        // Multi-pass harmonic diffusion from unmasked neighbors inward
-        for (pass in 0 until 24) {
-            var changed = false
-            for (y in 1 until h - 1) {
-                val off = y * w
-                for (x in 1 until w - 1) {
-                    val idx = off + x
-                    if (!isMasked[idx]) continue
-                    var sr = 0f; var sg = 0f; var sb = 0f; var cnt = 0
-                    val nb = intArrayOf(idx - 1, idx + 1, idx - w, idx + w, idx - w - 1, idx - w + 1, idx + w - 1, idx + w + 1)
-                    for (n in nb) {
-                        if (!isMasked[n] || pass > 0) {
-                            val wt = if (!isMasked[n]) 2f else 1f
-                            sr += rBuf[n] * wt; sg += gBuf[n] * wt; sb += bBuf[n] * wt; cnt += wt.toInt()
+        // Dilate mask by 3px so object edge halo is completely covered
+        val origMask = BooleanArray(w * h)
+        val padD = 3
+        val dMinX = max(1, minX - padD); val dMaxX = min(w - 2, maxX + padD)
+        val dMinY = max(1, minY - padD); val dMaxY = min(h - 2, maxY + padD)
+        for (y in dMinY..dMaxY) {
+            val off = y * w
+            for (x in dMinX..dMaxX) {
+                var hit = false
+                var dy = -padD
+                while (dy <= padD && !hit) {
+                    val yy = y + dy
+                    if (yy in 0 until h) {
+                        val o2 = yy * w
+                        var dx = -padD
+                        while (dx <= padD) {
+                            val xx = x + dx
+                            if (xx in 0 until w && rawMask[o2 + xx]) { hit = true; break }
+                            dx++
                         }
                     }
-                    if (cnt > 0) {
-                        rBuf[idx] = sr / cnt; gBuf[idx] = sg / cnt; bBuf[idx] = sb / cnt
-                        changed = true
+                    dy++
+                }
+                origMask[off + x] = hit
+            }
+        }
+
+        val bw = dMaxX - dMinX + 1
+        val bh = dMaxY - dMinY + 1
+
+        if (mode == 2) {
+            // Mode 2: Kloning — find cleanest adjacent unmasked region with closest border color
+            val origPx = px.copyOf()
+            var borderR = 0L; var borderG = 0L; var borderB = 0L; var bCnt = 0L
+            for (y in dMinY..dMaxY) {
+                for (x in dMinX..dMaxX) {
+                    val idx = y * w + x
+                    if (!origMask[idx]) continue
+                    for (nb in intArrayOf(idx - 1, idx + 1, idx - w, idx + w)) {
+                        if (nb in 0 until w * h && !origMask[nb]) {
+                            val c = origPx[nb]
+                            borderR += (c shr 16) and 0xFF; borderG += (c shr 8) and 0xFF; borderB += c and 0xFF
+                            bCnt++
+                        }
                     }
                 }
             }
-            if (!changed) break
+            val avgR = if (bCnt > 0) (borderR / bCnt).toInt() else 128
+            val avgG = if (bCnt > 0) (borderG / bCnt).toInt() else 128
+            val avgB = if (bCnt > 0) (borderB / bCnt).toInt() else 128
+
+            val candidates = arrayOf(
+                Pair(-(bw + 6), 0), Pair(bw + 6, 0),
+                Pair(0, -(bh + 6)), Pair(0, bh + 6),
+                Pair(-(bw + 6), -(bh + 6)), Pair(bw + 6, -(bh + 6)),
+                Pair(-(bw + 6), bh + 6), Pair(bw + 6, bh + 6)
+            )
+            var bestOx = bw + 6; var bestOy = 0; var bestScore = Long.MAX_VALUE
+            for ((ox, oy) in candidates) {
+                val sx0 = dMinX + ox; val sy0 = dMinY + oy
+                if (sx0 < 2 || sy0 < 2 || sx0 + bw >= w - 2 || sy0 + bh >= h - 2) continue
+                var diff = 0L; var cnt = 0L
+                var y = dMinY
+                while (y <= dMaxY) {
+                    var x = dMinX
+                    while (x <= dMaxX) {
+                        val sIdx = (y + oy) * w + (x + ox)
+                        if (!origMask[sIdx]) {
+                            val c = origPx[sIdx]
+                            diff += abs(((c shr 16) and 0xFF) - avgR) + abs(((c shr 8) and 0xFF) - avgG) + abs((c and 0xFF) - avgB)
+                            cnt++
+                        }
+                        x += 3
+                    }
+                    y += 3
+                }
+                if (cnt > 0) {
+                    val sc = diff / cnt
+                    if (sc < bestScore) { bestScore = sc; bestOx = ox; bestOy = oy }
+                }
+            }
+            for (y in dMinY..dMaxY) {
+                val off = y * w
+                for (x in dMinX..dMaxX) {
+                    val idx = off + x
+                    if (!origMask[idx]) continue
+                    val sx = (x + bestOx).coerceIn(0, w - 1)
+                    val sy = (y + bestOy).coerceIn(0, h - 1)
+                    px[idx] = origPx[sy * w + sx]
+                }
+            }
+            featherSeam(px, origPx, origMask, w, h, dMinX, dMaxX, dMinY, dMaxY)
+            out.setPixels(px, 0, w, 0, 0, w, h)
+            return out
         }
 
-        for (i in px.indices) {
-            if (isMasked[i]) {
-                val r = max(0, min(255, rBuf[i].toInt()))
-                val g = max(0, min(255, gBuf[i].toInt()))
-                val b = max(0, min(255, bBuf[i].toInt()))
-                px[i] = Color.rgb(r, g, b)
+        // Mode 0 (Hapus) & Mode 1 (Healing): Exemplar Patch-Based Texture Synthesis (onion-peel inward)
+        val origPx = px.copyOf()
+        val unknown = origMask.copyOf()
+        val patchR = max(3, min(7, min(bw, bh) / 8 + 3)) // 3..7 => 7x7 up to 15x15 patches
+        val searchR = max(48, min(140, max(bw, bh) + 28))
+
+        // Precompute spiral/ring search offsets for fast candidate sampling
+        val offsetsX = IntArray(72)
+        val offsetsY = IntArray(72)
+        var offCount = 0
+        val radii = intArrayOf(
+            max(patchR * 2 + 2, 12),
+            max(patchR * 3 + 4, 22),
+            max(patchR * 5, 36),
+            min(searchR, max(bw, bh) / 2 + 18),
+            min(searchR, max(bw, bh) + 12)
+        )
+        for (rad in radii) {
+            val steps = 14
+            for (k in 0 until steps) {
+                if (offCount >= offsetsX.size) break
+                val ang = (k.toDouble() / steps) * 2.0 * Math.PI
+                offsetsX[offCount] = (cos(ang) * rad).toInt()
+                offsetsY[offCount] = (sin(ang) * rad).toInt()
+                offCount++
             }
         }
+
+        // Onion-peel loop: fill boundary pixels first using best-matching sharp unmasked patches
+        val stride = max(2, patchR / 2)
+        var safety = 0
+        while (safety < 120) {
+            safety++
+            // Collect current boundary centers on the active front
+            val frontX = IntArray(4096)
+            val frontY = IntArray(4096)
+            var fCount = 0
+            var y = dMinY
+            while (y <= dMaxY && fCount < frontX.size) {
+                val off = y * w
+                var x = dMinX
+                while (x <= dMaxX && fCount < frontX.size) {
+                    val idx = off + x
+                    if (unknown[idx]) {
+                        val touchesKnown = !unknown[idx - 1] || !unknown[idx + 1] || !unknown[idx - w] || !unknown[idx + w]
+                        if (touchesKnown) {
+                            frontX[fCount] = x; frontY[fCount] = y; fCount++
+                        }
+                    }
+                    x += stride
+                }
+                y += stride
+            }
+            if (fCount == 0) {
+                // Fine-grain sweep for any leftover single pixels
+                var leftAny = false
+                for (yy in dMinY..dMaxY) {
+                    val off = yy * w
+                    for (xx in dMinX..dMaxX) {
+                        val idx = off + xx
+                        if (unknown[idx]) {
+                            var sr = 0; var sg = 0; var sb = 0; var cnt = 0
+                            for (nb in intArrayOf(idx - 1, idx + 1, idx - w, idx + w)) {
+                                if (!unknown[nb]) {
+                                    val c = px[nb]
+                                    sr += (c shr 16) and 0xFF; sg += (c shr 8) and 0xFF; sb += c and 0xFF; cnt++
+                                }
+                            }
+                            if (cnt > 0) {
+                                px[idx] = (0xFF shl 24) or ((sr / cnt) shl 16) or ((sg / cnt) shl 8) or (sb / cnt)
+                                unknown[idx] = false
+                                leftAny = true
+                            }
+                        }
+                    }
+                }
+                if (!leftAny) break
+                continue
+            }
+
+            // Fill each front point with its best-matching clean source patch
+            for (fi in 0 until fCount) {
+                val cx = frontX[fi]; val cy = frontY[fi]
+                if (!unknown[cy * w + cx]) continue
+
+                var bestSx = -1; var bestSy = -1; var bestErr = Long.MAX_VALUE
+                for (oi in 0 until offCount) {
+                    val sx = cx + offsetsX[oi]
+                    val sy = cy + offsetsY[oi]
+                    if (sx - patchR < 1 || sx + patchR >= w - 1 || sy - patchR < 1 || sy + patchR >= h - 1) continue
+                    // Candidate source patch MUST be completely outside the original mask!
+                    if (origMask[sy * w + sx] ||
+                        origMask[(sy - patchR) * w + (sx - patchR)] ||
+                        origMask[(sy - patchR) * w + (sx + patchR)] ||
+                        origMask[(sy + patchR) * w + (sx - patchR)] ||
+                        origMask[(sy + patchR) * w + (sx + patchR)]) continue
+
+                    // Compute SSD on known pixels in the patch window (step 2 for speed)
+                    var err = 0L; var kCnt = 0
+                    var dy = -patchR
+                    while (dy <= patchR) {
+                        val ty = cy + dy; val qy = sy + dy
+                        if (ty in 0 until h) {
+                            val tOff = ty * w; val qOff = qy * w
+                            var dx = -patchR
+                            while (dx <= patchR) {
+                                val tx = cx + dx
+                                if (tx in 0 until w) {
+                                    val tIdx = tOff + tx
+                                    if (!unknown[tIdx]) {
+                                        val tc = px[tIdx]; val qc = origPx[qOff + (sx + dx)]
+                                        val dr = ((tc shr 16) and 0xFF) - ((qc shr 16) and 0xFF)
+                                        val dg = ((tc shr 8) and 0xFF) - ((qc shr 8) and 0xFF)
+                                        val db = (tc and 0xFF) - (qc and 0xFF)
+                                        err += (dr * dr + dg * dg + db * db).toLong()
+                                        kCnt++
+                                    }
+                                }
+                                dx += 2
+                            }
+                        }
+                        dy += 2
+                    }
+                    if (kCnt > 0) {
+                        val avgErr = err / kCnt
+                        if (avgErr < bestErr) {
+                            bestErr = avgErr; bestSx = sx; bestSy = sy
+                            if (avgErr < 35L) break
+                        }
+                    }
+                }
+
+                if (bestSx >= 0) {
+                    // Compute gentle illumination offset between target known pixels & source patch
+                    var offR = 0; var offG = 0; var offB = 0; var kCnt = 0
+                    for (dy in -patchR..patchR step 2) {
+                        val ty = cy + dy; if (ty !in 0 until h) continue
+                        val tOff = ty * w; val qOff = (bestSy + dy) * w
+                        for (dx in -patchR..patchR step 2) {
+                            val tx = cx + dx; if (tx !in 0 until w) continue
+                            val tIdx = tOff + tx
+                            if (!unknown[tIdx]) {
+                                val tc = px[tIdx]; val qc = origPx[qOff + (bestSx + dx)]
+                                offR += ((tc shr 16) and 0xFF) - ((qc shr 16) and 0xFF)
+                                offG += ((tc shr 8) and 0xFF) - ((qc shr 8) and 0xFF)
+                                offB += (tc and 0xFF) - (qc and 0xFF)
+                                kCnt++
+                            }
+                        }
+                    }
+                    val adjWeight = if (mode == 1) 0.72f else 0.35f
+                    val dR = if (kCnt > 0) ((offR / kCnt) * adjWeight).toInt().coerceIn(-36, 36) else 0
+                    val dG = if (kCnt > 0) ((offG / kCnt) * adjWeight).toInt().coerceIn(-36, 36) else 0
+                    val dB = if (kCnt > 0) ((offB / kCnt) * adjWeight).toInt().coerceIn(-36, 36) else 0
+
+                    for (dy in -patchR..patchR) {
+                        val ty = cy + dy; if (ty !in 0 until h) continue
+                        val qy = (bestSy + dy).coerceIn(0, h - 1)
+                        val tOff = ty * w; val qOff = qy * w
+                        for (dx in -patchR..patchR) {
+                            val tx = cx + dx; if (tx !in 0 until w) continue
+                            val tIdx = tOff + tx
+                            if (unknown[tIdx]) {
+                                val qx = (bestSx + dx).coerceIn(0, w - 1)
+                                val qc = origPx[qOff + qx]
+                                val rr = (((qc shr 16) and 0xFF) + dR).coerceIn(0, 255)
+                                val gg = (((qc shr 8) and 0xFF) + dG).coerceIn(0, 255)
+                                val bb = ((qc and 0xFF) + dB).coerceIn(0, 255)
+                                px[tIdx] = (0xFF shl 24) or (rr shl 16) or (gg shl 8) or bb
+                                unknown[tIdx] = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Soft 2px seam blend ONLY along the mask border so interior texture stays 100% sharp!
+        featherSeam(px, origPx, origMask, w, h, dMinX, dMaxX, dMinY, dMaxY)
         out.setPixels(px, 0, w, 0, 0, w, h)
-        if (scaledMask != mask) scaledMask.recycle()
         return out
     }
 
+    private fun featherSeam(
+        px: IntArray,
+        origPx: IntArray,
+        origMask: BooleanArray,
+        w: Int,
+        h: Int,
+        minX: Int,
+        maxX: Int,
+        minY: Int,
+        maxY: Int
+    ) {
+        val copy = px.copyOf()
+        for (y in max(1, minY)..min(h - 2, maxY)) {
+            val off = y * w
+            for (x in max(1, minX)..min(w - 2, maxX)) {
+                val idx = off + x
+                if (!origMask[idx]) continue
+                // Only gently blend pixels within 2px of the unmasked boundary
+                val nearEdge = !origMask[idx - 1] || !origMask[idx + 1] || !origMask[idx - w] || !origMask[idx + w] ||
+                    (x > 2 && !origMask[idx - 2]) || (x < w - 3 && !origMask[idx + 2]) ||
+                    (y > 2 && !origMask[idx - 2 * w]) || (y < h - 3 && !origMask[idx + 2 * w])
+                if (!nearEdge) continue
+                val c = copy[idx]; val l = copy[idx - 1]; val ri = copy[idx + 1]; val u = copy[idx - w]; val d = copy[idx + w]
+                val rr = (((c shr 16) and 0xFF) * 2 + ((l shr 16) and 0xFF) + ((ri shr 16) and 0xFF) + ((u shr 16) and 0xFF) + ((d shr 16) and 0xFF)) / 6
+                val gg = (((c shr 8) and 0xFF) * 2 + ((l shr 8) and 0xFF) + ((ri shr 8) and 0xFF) + ((u shr 8) and 0xFF) + ((d shr 8) and 0xFF)) / 6
+                val bb = ((c and 0xFF) * 2 + (l and 0xFF) + (ri and 0xFF) + (u and 0xFF) + (d and 0xFF)) / 6
+                px[idx] = (0xFF shl 24) or (rr shl 16) or (gg shl 8) or bb
+            }
+        }
+    }
+
     /**
-     * Applies selective Mask adjustment (exposure & warmth) strictly inside painted mask strokes.
+     * Professional Lightroom-grade selective Mask adjustment (Exposure, Contrast, Highlights, Shadows, Temp, Tint, Saturation)
+     * smoothly blended by feathered mask alpha.
      */
-    fun applySelectiveMask(src: Bitmap, mask: Bitmap, expAdj: Int, warmAdj: Int): Bitmap {
+    fun applySelectiveMask(src: Bitmap, mask: Bitmap, expAdj: Int, warmAdj: Int): Bitmap =
+        applySelectiveMaskPro(src, mask, MaskAdjust(exposure = expAdj, temp = warmAdj))
+
+    fun applySelectiveMaskPro(src: Bitmap, mask: Bitmap, adj: MaskAdjust): Bitmap {
+        if (!adj.isActive()) return src.copy(Bitmap.Config.ARGB_8888, true)
         val w = src.width; val h = src.height
         val scaledMask = if (mask.width != w || mask.height != h) Bitmap.createScaledBitmap(mask, w, h, true) else mask
         val out = src.copy(Bitmap.Config.ARGB_8888, true)
         val px = IntArray(w * h); val mpx = IntArray(w * h)
         out.getPixels(px, 0, w, 0, 0, w, h)
         scaledMask.getPixels(mpx, 0, w, 0, 0, w, h)
-        val expDelta = expAdj * 1.15f
-        val wDelta = warmAdj * 0.75f
+        if (scaledMask != mask) scaledMask.recycle()
+
+        val expMul = 2.0.pow(adj.exposure / 55.0).toFloat()
+        val conFac = 1f + (adj.contrast / 115f)
+        val hiAmt = adj.highlights / 100f
+        val shAmt = adj.shadows / 100f
+        val tempShift = adj.temp * 1.1f
+        val tintShift = adj.tint * 0.85f
+        val satMul = 1f + (adj.saturation / 100f)
+        val hasTone = adj.highlights != 0 || adj.shadows != 0
+
         for (i in px.indices) {
             val a = ((mpx[i] ushr 24) and 0xFF) / 255f
-            if (a < 0.05f) continue
+            if (a < 0.01f) continue
             val c = px[i]
-            val r = max(0, min(255, (((c shr 16) and 0xFF) + (expDelta + wDelta) * a).toInt()))
-            val g = max(0, min(255, (((c shr 8) and 0xFF) + expDelta * a).toInt()))
-            val b = max(0, min(255, ((c and 0xFF) + (expDelta - wDelta) * a).toInt()))
-            px[i] = Color.rgb(r, g, b)
+            val r0 = ((c shr 16) and 0xFF).toFloat()
+            val g0 = ((c shr 8) and 0xFF).toFloat()
+            val b0 = (c and 0xFF).toFloat()
+
+            var r = r0 * expMul
+            var g = g0 * expMul
+            var b = b0 * expMul
+
+            r += tempShift + tintShift * 0.35f
+            g -= tintShift * 0.55f
+            b -= tempShift - tintShift * 0.35f
+
+            if (conFac != 1f) {
+                r = (r - 128f) * conFac + 128f
+                g = (g - 128f) * conFac + 128f
+                b = (b - 128f) * conFac + 128f
+            }
+            if (hasTone) {
+                val lum = (0.299f * r + 0.587f * g + 0.114f * b).coerceIn(0f, 255f) / 255f
+                val shMask = (1f - lum) * (1f - lum)
+                val hiMask = lum * lum
+                val dT = (shAmt * 52f * shMask) + (hiAmt * 52f * hiMask)
+                r += dT; g += dT; b += dT
+            }
+            if (adj.saturation != 0) {
+                val gray = 0.299f * r + 0.587f * g + 0.114f * b
+                r = gray + (r - gray) * satMul
+                g = gray + (g - gray) * satMul
+                b = gray + (b - gray) * satMul
+            }
+
+            val outR = (r0 + (r - r0) * a).toInt().coerceIn(0, 255)
+            val outG = (g0 + (g - g0) * a).toInt().coerceIn(0, 255)
+            val outB = (b0 + (b - b0) * a).toInt().coerceIn(0, 255)
+            px[i] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
         }
         out.setPixels(px, 0, w, 0, 0, w, h)
-        if (scaledMask != mask) scaledMask.recycle()
         return out
     }
 
