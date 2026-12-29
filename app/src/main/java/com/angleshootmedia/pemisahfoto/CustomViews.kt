@@ -1203,7 +1203,7 @@ class WatermarkPreviewView(context: Context) : View(context) {
     }
 }
 
-class CollageThumbView(context: Context, private val slots: List<RectF>, var selected: Boolean = false) : View(context) {
+class CollageThumbView(context: Context, private val slots: List<RectF>, var isActiveSlot: Boolean = false) : View(context) {
     private val d = resources.displayMetrics.density
     private val pBg = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pCell = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1213,14 +1213,14 @@ class CollageThumbView(context: Context, private val slots: List<RectF>, var sel
         super.onDraw(canvas)
         val w = width.toFloat(); val h = height.toFloat()
         val pad = 4f * d
-        pBg.color = if (selected) Color.parseColor("#2A2312") else Color.parseColor("#181922")
+        pBg.color = if (isActiveSlot) Color.parseColor("#2A2312") else Color.parseColor("#181922")
         canvas.drawRoundRect(RectF(1f, 1f, w - 1f, h - 1f), 8f * d, 8f * d, pBg)
-        pBorder.color = if (selected) Color.parseColor("#D4A72C") else Color.parseColor("#353846")
+        pBorder.color = if (isActiveSlot) Color.parseColor("#D4A72C") else Color.parseColor("#353846")
         canvas.drawRoundRect(RectF(1.5f, 1.5f, w - 1.5f, h - 1.5f), 8f * d, 8f * d, pBorder)
 
         val iw = (w - pad * 2f).coerceAtLeast(4f)
         val ih = (h - pad * 2f).coerceAtLeast(4f)
-        pCell.color = if (selected) Color.parseColor("#D4A72C") else Color.parseColor("#6B7082")
+        pCell.color = if (isActiveSlot) Color.parseColor("#D4A72C") else Color.parseColor("#6B7082")
         val gap = 1.4f * d
         for (s in slots) {
             val r = RectF(
