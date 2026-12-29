@@ -848,7 +848,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==================== 03 STUDIO GRID IG (POTONG GRID + KOLASE 2–10 + FEED IG) ====================
-    private fun buildGridIgPage(): View {
+    private fun buildIgGridPage(): View {
         val sv = ScrollView(this)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
