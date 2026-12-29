@@ -318,7 +318,7 @@ object PhotoEngine {
         else cur
     }
 
-    fun applyEdits(source: Bitmap, p: EditParams, isCancelled: () -> Boolean = { false }): Bitmap {
+    fun applyEdits(source: Bitmap, p: EditParams, fastMode: Boolean = false, isCancelled: () -> Boolean = { false }): Bitmap {
         val base = applyGeometryAndCrop(source, p)
 
         val w = base.width; val h = base.height
@@ -348,6 +348,26 @@ object PhotoEngine {
         var hasHsl = false
         for (i in 0..7) {
             if (p.hslHue[i] != 0 || p.hslSat[i] != 0 || p.hslLum[i] != 0) { hasHsl = true; break }
+        }
+        val hslDH = if (hasHsl && !p.bwMode) FloatArray(360) else null
+        val hslDS = if (hasHsl && !p.bwMode) FloatArray(360) else null
+        val hslDL = if (hasHsl && !p.bwMode) FloatArray(360) else null
+        if (hslDH != null && hslDS != null && hslDL != null) {
+            for (deg in 0 until 360) {
+                var dh = 0f; var ds = 0f; var dl = 0f
+                val hF = deg.toFloat()
+                for (ci in 0..7) {
+                    var dist = abs(hF - PresetCatalog.HSL_CENTERS[ci])
+                    if (dist > 180f) dist = 360f - dist
+                    if (dist < 42f) {
+                        val wt = 1f - dist / 42f
+                        dh += p.hslHue[ci] * 0.35f * wt
+                        ds += (p.hslSat[ci] / 100f) * wt
+                        dl += (p.hslLum[ci] / 100f) * 0.32f * wt
+                    }
+                }
+                hslDH[deg] = dh; hslDS[deg] = ds; hslDL[deg] = dl
+            }
         }
         val hasTone = p.highlights != 0 || p.shadows != 0 || p.whites != 0 || p.blacks != 0
         val hasClar = abs(clarAmt) > 0.01f
@@ -441,50 +461,43 @@ object PhotoEngine {
                             b = cLum + (cb - cLum) * refSat
                         }
 
-                        if (hasHsl && !p.bwMode) {
-                            val rn = r.coerceIn(0f, 255f) / 255f
-                            val gn = g.coerceIn(0f, 255f) / 255f
-                            val bn = b.coerceIn(0f, 255f) / 255f
+                        if (hslDH != null && hslDS != null && hslDL != null) {
+                            val rn = r.coerceIn(0f, 255f) * 0.003921569f
+                            val gn = g.coerceIn(0f, 255f) * 0.003921569f
+                            val bn = b.coerceIn(0f, 255f) * 0.003921569f
                             val cMax = max(rn, max(gn, bn))
                             val cMin = min(rn, min(gn, bn))
                             val delta = cMax - cMin
-                            var hDeg = if (delta < 0.0001f) 0f else when (cMax) {
-                                rn -> 60f * (((gn - bn) / delta) % 6f)
-                                gn -> 60f * (((bn - rn) / delta) + 2f)
-                                else -> 60f * (((rn - gn) / delta) + 4f)
-                            }
-                            if (hDeg < 0f) hDeg += 360f
-                            var sVal = if (cMax < 0.0001f) 0f else delta / cMax
-                            var vVal = cMax
-                            var dH = 0f; var dS = 0f; var dL = 0f
-                            for (ci in 0..7) {
-                                var dist = abs(hDeg - PresetCatalog.HSL_CENTERS[ci])
-                                if (dist > 180f) dist = 360f - dist
-                                if (dist < 42f) {
-                                    val wt = 1f - dist / 42f
-                                    dH += p.hslHue[ci] * 0.35f * wt
-                                    dS += (p.hslSat[ci] / 100f) * wt
-                                    dL += (p.hslLum[ci] / 100f) * 0.32f * wt
+                            if (delta > 0.0005f) {
+                                var hDeg = when (cMax) {
+                                    rn -> 60f * (((gn - bn) / delta) % 6f)
+                                    gn -> 60f * (((bn - rn) / delta) + 2f)
+                                    else -> 60f * (((rn - gn) / delta) + 4f)
+                                }
+                                if (hDeg < 0f) hDeg += 360f
+                                val hIdx = hDeg.toInt().coerceIn(0, 359)
+                                val dH = hslDH[hIdx]; val dS = hslDS[hIdx]; val dL = hslDL[hIdx]
+                                if (dH != 0f || dS != 0f || dL != 0f) {
+                                    hDeg = (hDeg + dH + 360f) % 360f
+                                    val sVal = ((delta / cMax) * (1f + dS)).coerceIn(0f, 1f)
+                                    val vVal = (cMax + dL).coerceIn(0f, 1f)
+                                    val cC = vVal * sVal
+                                    val xC = cC * (1f - abs((hDeg / 60f) % 2f - 1f))
+                                    val mC = vVal - cC
+                                    val rr: Float; val gg: Float; val bb: Float
+                                    when ((hDeg / 60f).toInt() % 6) {
+                                        0 -> { rr = cC; gg = xC; bb = 0f }
+                                        1 -> { rr = xC; gg = cC; bb = 0f }
+                                        2 -> { rr = 0f; gg = cC; bb = xC }
+                                        3 -> { rr = 0f; gg = xC; bb = cC }
+                                        4 -> { rr = xC; gg = 0f; bb = cC }
+                                        else -> { rr = cC; gg = 0f; bb = xC }
+                                    }
+                                    r = (rr + mC) * 255f
+                                    g = (gg + mC) * 255f
+                                    b = (bb + mC) * 255f
                                 }
                             }
-                            hDeg = (hDeg + dH + 360f) % 360f
-                            sVal = (sVal * (1f + dS)).coerceIn(0f, 1f)
-                            vVal = (vVal + dL).coerceIn(0f, 1f)
-                            val cC = vVal * sVal
-                            val xC = cC * (1f - abs((hDeg / 60f) % 2f - 1f))
-                            val mC = vVal - cC
-                            val sec = (hDeg / 60f).toInt() % 6
-                            val (rr, gg, bb) = when (sec) {
-                                0 -> Triple(cC, xC, 0f)
-                                1 -> Triple(xC, cC, 0f)
-                                2 -> Triple(0f, cC, xC)
-                                3 -> Triple(0f, xC, cC)
-                                4 -> Triple(xC, 0f, cC)
-                                else -> Triple(cC, 0f, xC)
-                            }
-                            r = (rr + mC) * 255f
-                            g = (gg + mC) * 255f
-                            b = (bb + mC) * 255f
                         }
 
                         if (hasCg) {
@@ -526,8 +539,8 @@ object PhotoEngine {
         }
         latch.await()
 
-        // Fast NR Luma / Color smoothing pass
-        if (p.nrLuma > 3 || p.nrColor > 3) {
+        // Fast NR Luma / Color smoothing pass (skipped on fast drag pass)
+        if (!fastMode && !isCancelled() && (p.nrLuma > 3 || p.nrColor > 3)) {
             val lStr = (p.nrLuma / 100f) * 0.35f
             val cStr = (p.nrColor / 100f) * 0.45f
             val copy = px.copyOf()
@@ -552,8 +565,8 @@ object PhotoEngine {
             }
         }
 
-        // Sharpness pass
-        if (p.sharpness > 2) {
+        // Sharpness pass (skipped on fast drag pass)
+        if (!fastMode && !isCancelled() && p.sharpness > 2) {
             val sAmt = (p.sharpness / 100f) * 0.65f
             val copy = px.copyOf()
             for (y in 1 until h - 1) {

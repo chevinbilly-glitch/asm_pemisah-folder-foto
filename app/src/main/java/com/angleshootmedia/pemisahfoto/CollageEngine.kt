@@ -3,10 +3,16 @@ package com.angleshootmedia.pemisahfoto
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
 import kotlin.math.max
 import kotlin.math.min
 
@@ -16,7 +22,68 @@ data class CollageTemplate(
     val slots: List<RectF> // normalized 0f..1f
 )
 
+data class GridSplitOptions(
+    val cols: Int = 2,
+    val rows: Int = 1,
+    val tileAspect: Float = 0.8f,
+    val gradientMode: Int = 1,       // 0=None, 1=Soft Blend, 2=Sinematik Gelap, 3=Emas Hangat, 4=Putih Editorial, 5=Kabut Pastel
+    val gradientStrength: Int = 55,  // 0..100
+    val templateIdx: Int = 0,        // 0=Clean, 1=Gradasi Menyatu, 2=Editorial Magazine, 3=Polaroid Split, 4=Film 35mm, 5=Minimal Border
+    val showBanner: Boolean = false,
+    val bannerText: String = "ANGLE SHOOT MEDIA",
+    val bannerPos: Int = 0           // 0=Atas, 1=Tengah, 2=Bawah
+)
+
+data class CollageStyleOptions(
+    val spacingPx: Int = 12,
+    val cornerRadiusPx: Float = 14f,
+    val bgColor: Int = Color.WHITE,
+    val gradientMode: Int = 0,       // 0=Polos, 1=Blend Antar Foto, 2=Gradasi Gelap, 3=Gradasi Emas, 4=Gradasi Pastel, 5=Kabut Putih
+    val gradientStrength: Int = 55,  // 0..100
+    val styleTemplateIdx: Int = 0,   // 0=Clean, 1=Gradasi Menyatu, 2=Sinematik Dark, 3=Editorial Magazine, 4=Polaroid, 5=Film 35mm, 6=Golden Luxury, 7=Soft Pastel
+    val showBanner: Boolean = false,
+    val bannerText: String = "ANGLE SHOOT MEDIA"
+)
+
 object CollageEngine {
+
+    val SPLIT_GRADIENT_NAMES = arrayOf(
+        "Tanpa Gradasi",
+        "Menyatu Halus",
+        "Sinematik Gelap",
+        "Emas Hangat",
+        "Putih Editorial",
+        "Kabut Pastel"
+    )
+
+    val SPLIT_TEMPLATE_NAMES = arrayOf(
+        "Clean Seamless",
+        "Gradasi Menyatu",
+        "Editorial Mag",
+        "Polaroid Split",
+        "Film 35mm",
+        "Minimal Border"
+    )
+
+    val COLLAGE_GRADIENT_NAMES = arrayOf(
+        "Polos",
+        "Blend Antar Foto",
+        "Gradasi Gelap",
+        "Gradasi Emas",
+        "Gradasi Pastel",
+        "Kabut Putih"
+    )
+
+    val COLLAGE_STYLE_NAMES = arrayOf(
+        "Clean Minimal",
+        "Gradasi Menyatu",
+        "Sinematik Dark",
+        "Editorial Mag",
+        "Polaroid Estetik",
+        "Film 35mm",
+        "Golden Luxury",
+        "Soft Pastel IG"
+    )
 
     private fun r(l: Float, t: Float, ri: Float, b: Float) = RectF(l, t, ri, b)
 
@@ -110,58 +177,6 @@ object CollageEngine {
         )
     }
 
-    fun renderCollage(
-        bitmaps: List<Bitmap>,
-        template: CollageTemplate,
-        outW: Int,
-        outH: Int,
-        spacingPx: Int,
-        cornerRadiusPx: Float,
-        bgColor: Int
-    ): Bitmap {
-        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        canvas.drawColor(bgColor)
-        val halfGap = spacingPx * 0.5f
-        val padOuter = spacingPx.toFloat()
-        val innerW = (outW - padOuter * 2f).coerceAtLeast(10f)
-        val innerH = (outH - padOuter * 2f).coerceAtLeast(10f)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val emptyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#242630") }
-        val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#8A8D9A")
-            textSize = max(18f, outW * 0.032f)
-            textAlign = Paint.Align.CENTER
-        }
-
-        for ((i, slot) in template.slots.withIndex()) {
-            val dst = RectF(
-                padOuter + slot.left * innerW + halfGap,
-                padOuter + slot.top * innerH + halfGap,
-                padOuter + slot.right * innerW - halfGap,
-                padOuter + slot.bottom * innerH - halfGap
-            )
-            if (dst.width() <= 2f || dst.height() <= 2f) continue
-            val save = canvas.save()
-            if (cornerRadiusPx > 0.5f) {
-                val clip = Path().apply { addRoundRect(dst, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW) }
-                canvas.clipPath(clip)
-            } else {
-                canvas.clipRect(dst)
-            }
-            val bmp = if (i < bitmaps.size) bitmaps[i] else null
-            if (bmp != null) {
-                val srcRect = centerCropRect(bmp.width, bmp.height, dst.width() / dst.height())
-                canvas.drawBitmap(bmp, srcRect, dst, paint)
-            } else {
-                canvas.drawRect(dst, emptyPaint)
-                canvas.drawText("${i + 1}", dst.centerX(), dst.centerY() + txtPaint.textSize * 0.35f, txtPaint)
-            }
-            canvas.restoreToCount(save)
-        }
-        return out
-    }
-
     private fun centerCropRect(bw: Int, bh: Int, targetAspect: Float): Rect {
         val curAspect = bw.toFloat() / bh.coerceAtLeast(1)
         return if (curAspect > targetAspect) {
@@ -175,56 +190,223 @@ object CollageEngine {
         }
     }
 
-    fun splitGridTiles(src: Bitmap, cols: Int, rows: Int, tileAspect: Float = 1f): List<Bitmap> {
-        val targetTotalAspect = (cols.toFloat() * tileAspect) / rows.coerceAtLeast(1)
-        val crop = centerCropRect(src.width, src.height, targetTotalAspect)
-        val tw = (crop.width() / cols).coerceAtLeast(1)
-        val th = (crop.height() / rows).coerceAtLeast(1)
-        val tiles = mutableListOf<Bitmap>()
-        for (r in 0 until rows) {
-            for (c in 0 until cols) {
-                val x = (crop.left + c * tw).coerceIn(0, max(0, src.width - tw))
-                val y = (crop.top + r * th).coerceIn(0, max(0, src.height - th))
-                val w = min(tw, src.width - x).coerceAtLeast(1)
-                val h = min(th, src.height - y).coerceAtLeast(1)
-                tiles.add(Bitmap.createBitmap(src, x, y, w, h))
-            }
+    private fun drawFilmSprockets(c: Canvas, w: Float, h: Float, barH: Float) {
+        val pBar = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0B0B0F") }
+        c.drawRect(0f, 0f, w, barH, pBar)
+        c.drawRect(0f, h - barH, w, h, pBar)
+        val pHole = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2A2C36") }
+        val holeW = max(10f, barH * 0.48f)
+        val holeH = max(8f, barH * 0.52f)
+        val step = holeW * 1.95f
+        val topY = (barH - holeH) * 0.5f
+        val botY = h - barH + (barH - holeH) * 0.5f
+        var x = step * 0.35f
+        while (x + holeW < w) {
+            c.drawRoundRect(RectF(x, topY, x + holeW, topY + holeH), holeW * 0.2f, holeW * 0.2f, pHole)
+            c.drawRoundRect(RectF(x, botY, x + holeW, botY + holeH), holeW * 0.2f, holeW * 0.2f, pHole)
+            x += step
         }
-        return tiles
     }
 
-    fun renderGridCutPreview(src: Bitmap, cols: Int, rows: Int, tileAspect: Float = 1f): Bitmap {
-        val targetTotalAspect = (cols.toFloat() * tileAspect) / rows.coerceAtLeast(1)
+    private fun drawContinuousBanner(c: Canvas, w: Float, h: Float, text: String, pos: Int, lightTheme: Boolean) {
+        val label = text.trim()
+        if (label.isEmpty()) return
+        val bandH = max(44f, min(w, h) * 0.115f)
+        val top = when (pos) {
+            0 -> h * 0.03f
+            1 -> (h - bandH) * 0.5f
+            else -> h - bandH - h * 0.03f
+        }
+        val bgGrad = LinearGradient(
+            0f, top, w, top,
+            if (lightTheme) intArrayOf(Color.argb(185, 255, 255, 255), Color.argb(225, 248, 244, 236), Color.argb(185, 255, 255, 255))
+            else intArrayOf(Color.argb(175, 10, 10, 14), Color.argb(225, 18, 18, 24), Color.argb(175, 10, 10, 14)),
+            floatArrayOf(0f, 0.5f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        val pBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = bgGrad }
+        c.drawRect(0f, top, w, top + bandH, pBg)
+
+        val pLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(185, 212, 167, 44)
+            strokeWidth = max(2f, bandH * 0.045f)
+        }
+        c.drawLine(w * 0.06f, top, w * 0.94f, top, pLine)
+        c.drawLine(w * 0.06f, top + bandH, w * 0.94f, top + bandH, pLine)
+
+        val pTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (lightTheme) Color.parseColor("#18181E") else Color.parseColor("#F5E6C4")
+            textSize = max(18f, bandH * 0.44f)
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            letterSpacing = 0.14f
+        }
+        val fm = pTxt.fontMetrics
+        val baseline = top + bandH * 0.5f - (fm.ascent + fm.descent) * 0.5f
+        c.drawText(label.uppercase(), w * 0.5f, baseline, pTxt)
+    }
+
+    // ==================== POTONG GRID (1 FOTO -> 2..12 FRAME + GRADASI SAMBUNGAN + TEMPLATE + BANNER) ====================
+
+    private fun composeGridCanvas(src: Bitmap, opt: GridSplitOptions): Bitmap {
+        val targetTotalAspect = (opt.cols.toFloat() * opt.tileAspect) / opt.rows.coerceAtLeast(1)
         val crop = centerCropRect(src.width, src.height, targetTotalAspect)
         val cropped = Bitmap.createBitmap(src, crop.left, crop.top, crop.width(), crop.height())
         val out = cropped.copy(Bitmap.Config.ARGB_8888, true)
         if (cropped != src) cropped.recycle()
+
+        val c = Canvas(out)
+        val w = out.width.toFloat()
+        val h = out.height.toFloat()
+
+        // 1. Template base framing (Polaroid / Editorial / Film / Minimal)
+        when (opt.templateIdx) {
+            2 -> { // Editorial Mag
+                val pad = min(w, h) * 0.032f
+                val pFrame = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F4EFE6") }
+                c.drawRect(0f, 0f, w, pad, pFrame)
+                c.drawRect(0f, h - pad, w, h, pFrame)
+                c.drawRect(0f, 0f, pad * 0.7f, h, pFrame)
+                c.drawRect(w - pad * 0.7f, 0f, w, h, pFrame)
+                val pGold = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#C99E32"); style = Paint.Style.STROKE; strokeWidth = max(2f, pad * 0.12f)
+                }
+                c.drawRect(pad * 0.7f, pad, w - pad * 0.7f, h - pad, pGold)
+            }
+            3 -> { // Polaroid Split
+                val topP = min(w, h) * 0.035f
+                val botP = min(w, h) * 0.12f
+                val sideP = min(w, h) * 0.025f
+                val pPol = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FAF8F4") }
+                c.drawRect(0f, 0f, w, topP, pPol)
+                c.drawRect(0f, h - botP, w, h, pPol)
+                c.drawRect(0f, 0f, sideP, h, pPol)
+                c.drawRect(w - sideP, 0f, w, h, pPol)
+            }
+            4 -> { // Film 35mm
+                drawFilmSprockets(c, w, h, min(w, h) * 0.075f)
+            }
+            5 -> { // Minimal Border
+                val bw = min(w, h) * 0.024f
+                val pBrd = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = bw * 2f }
+                c.drawRect(0f, 0f, w, h, pBrd)
+            }
+        }
+
+        // 2. Efek Gradasi Sambungan antar Frame (Seamless Gradient Blend across frame seams!)
+        val effGradMode = if (opt.templateIdx == 1 && opt.gradientMode == 0) 1 else opt.gradientMode
+        val strength = (opt.gradientStrength.coerceIn(0, 100) / 100f)
+        if (effGradMode != 0 && strength > 0.01f) {
+            val baseCol = when (effGradMode) {
+                1 -> Color.rgb(244, 240, 232)  // Menyatu Halus (warm soft blend)
+                2 -> Color.rgb(12, 12, 18)     // Sinematik Gelap
+                3 -> Color.rgb(218, 168, 56)   // Emas Hangat
+                4 -> Color.rgb(255, 255, 255)  // Putih Editorial
+                else -> Color.rgb(240, 224, 212) // Kabut Pastel
+            }
+            val peakAlpha = (when (effGradMode) {
+                1 -> 155f
+                2 -> 200f
+                3 -> 145f
+                4 -> 185f
+                else -> 165f
+            } * strength).toInt().coerceIn(0, 235)
+            val midAlpha = (peakAlpha * 0.42f).toInt()
+            val seamColPeak = Color.argb(peakAlpha, Color.red(baseCol), Color.green(baseCol), Color.blue(baseCol))
+            val seamColMid = Color.argb(midAlpha, Color.red(baseCol), Color.green(baseCol), Color.blue(baseCol))
+            val transparent = Color.argb(0, Color.red(baseCol), Color.green(baseCol), Color.blue(baseCol))
+
+            val pSeam = Paint(Paint.ANTI_ALIAS_FLAG)
+            // Vertical seams (Frame 1 <-> Frame 2 <-> ...)
+            val cellW = w / opt.cols
+            val bandW = cellW * (0.18f + 0.24f * strength)
+            for (col in 1 until opt.cols) {
+                val sx = w * col / opt.cols
+                pSeam.shader = LinearGradient(
+                    sx - bandW, 0f, sx + bandW, 0f,
+                    intArrayOf(transparent, seamColMid, seamColPeak, seamColMid, transparent),
+                    floatArrayOf(0f, 0.28f, 0.5f, 0.72f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                c.drawRect(sx - bandW, 0f, sx + bandW, h, pSeam)
+            }
+            // Horizontal seams (for 1x2, 3x2, 3x3, 3x4)
+            val cellH = h / opt.rows
+            val bandH = cellH * (0.18f + 0.24f * strength)
+            for (row in 1 until opt.rows) {
+                val sy = h * row / opt.rows
+                pSeam.shader = LinearGradient(
+                    0f, sy - bandH, 0f, sy + bandH,
+                    intArrayOf(transparent, seamColMid, seamColPeak, seamColMid, transparent),
+                    floatArrayOf(0f, 0.28f, 0.5f, 0.72f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                c.drawRect(0f, sy - bandH, w, sy + bandH, pSeam)
+            }
+            // Subtle outer cinematic/editorial top-bottom gradient for unified tone
+            val edgeH = h * (0.14f * strength)
+            val edgeCol = Color.argb((peakAlpha * 0.55f).toInt(), Color.red(baseCol), Color.green(baseCol), Color.blue(baseCol))
+            pSeam.shader = LinearGradient(0f, 0f, 0f, edgeH, edgeCol, transparent, Shader.TileMode.CLAMP)
+            c.drawRect(0f, 0f, w, edgeH, pSeam)
+            pSeam.shader = LinearGradient(0f, h - edgeH, 0f, h, transparent, edgeCol, Shader.TileMode.CLAMP)
+            c.drawRect(0f, h - edgeH, w, h, pSeam)
+        }
+
+        // 3. Optional continuous Banner spanning across frames
+        if (opt.showBanner && opt.bannerText.isNotBlank()) {
+            val light = (opt.templateIdx == 2 || opt.templateIdx == 3 || effGradMode == 4 || effGradMode == 5)
+            drawContinuousBanner(c, w, h, opt.bannerText, opt.bannerPos, light)
+        }
+
+        return out
+    }
+
+    fun splitGridTiles(src: Bitmap, opt: GridSplitOptions): List<Bitmap> {
+        val composed = composeGridCanvas(src, opt)
+        val tw = (composed.width / opt.cols).coerceAtLeast(1)
+        val th = (composed.height / opt.rows).coerceAtLeast(1)
+        val tiles = mutableListOf<Bitmap>()
+        for (r in 0 until opt.rows) {
+            for (c in 0 until opt.cols) {
+                val x = (c * tw).coerceIn(0, max(0, composed.width - tw))
+                val y = (r * th).coerceIn(0, max(0, composed.height - th))
+                val w = min(tw, composed.width - x).coerceAtLeast(1)
+                val h = min(th, composed.height - y).coerceAtLeast(1)
+                tiles.add(Bitmap.createBitmap(composed, x, y, w, h))
+            }
+        }
+        composed.recycle()
+        return tiles
+    }
+
+    fun renderGridCutPreview(src: Bitmap, opt: GridSplitOptions): Bitmap {
+        val out = composeGridCanvas(src, opt)
         val c = Canvas(out)
         val w = out.width.toFloat(); val h = out.height.toFloat()
         val pLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#D4A72C")
-            strokeWidth = max(3f, min(w, h) * 0.006f)
+            color = Color.argb(215, 212, 167, 44)
+            strokeWidth = max(3f, min(w, h) * 0.0055f)
             style = Paint.Style.STROKE
         }
         val pBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(175, 16, 16, 22) }
         val pTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = max(24f, min(w / cols, h / rows) * 0.22f)
+            textSize = max(22f, min(w / opt.cols, h / opt.rows) * 0.19f)
             textAlign = Paint.Align.CENTER
             isFakeBoldText = true
         }
-        for (col in 1 until cols) {
-            val x = w * col / cols
+        for (col in 1 until opt.cols) {
+            val x = w * col / opt.cols
             c.drawLine(x, 0f, x, h, pLine)
         }
-        for (row in 1 until rows) {
-            val y = h * row / rows
+        for (row in 1 until opt.rows) {
+            val y = h * row / opt.rows
             c.drawLine(0f, y, w, y, pLine)
         }
         var num = 1
-        val cw = w / cols; val ch = h / rows
-        for (row in 0 until rows) {
-            for (col in 0 until cols) {
+        val cw = w / opt.cols; val ch = h / opt.rows
+        for (row in 0 until opt.rows) {
+            for (col in 0 until opt.cols) {
                 val cx = col * cw + cw * 0.5f
                 val cy = row * ch + ch * 0.5f
                 val rad = pTxt.textSize * 0.72f
@@ -233,6 +415,175 @@ object CollageEngine {
                 num++
             }
         }
+        return out
+    }
+
+    // ==================== KOLASE 2–10 + EFEK GRADASI + TEMPLATE ====================
+
+    fun renderCollage(
+        bitmaps: List<Bitmap>,
+        template: CollageTemplate,
+        outW: Int,
+        outH: Int,
+        opt: CollageStyleOptions
+    ): Bitmap {
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val wF = outW.toFloat(); val hF = outH.toFloat()
+
+        // 1. Background (Solid or Gradient based on gradientMode / styleTemplateIdx)
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        when (opt.gradientMode) {
+            2 -> {
+                bgPaint.shader = LinearGradient(0f, 0f, wF, hF, Color.parseColor("#0B0C12"), Color.parseColor("#232536"), Shader.TileMode.CLAMP)
+                canvas.drawRect(0f, 0f, wF, hF, bgPaint)
+            }
+            3 -> {
+                bgPaint.shader = LinearGradient(0f, 0f, wF, hF, Color.parseColor("#1A140B"), Color.parseColor("#6B4E16"), Shader.TileMode.CLAMP)
+                canvas.drawRect(0f, 0f, wF, hF, bgPaint)
+            }
+            4 -> {
+                bgPaint.shader = LinearGradient(0f, 0f, wF, hF, Color.parseColor("#F9EFE6"), Color.parseColor("#EAD2C4"), Shader.TileMode.CLAMP)
+                canvas.drawRect(0f, 0f, wF, hF, bgPaint)
+            }
+            5 -> {
+                bgPaint.shader = LinearGradient(0f, 0f, 0f, hF, Color.WHITE, Color.parseColor("#EAECEF"), Shader.TileMode.CLAMP)
+                canvas.drawRect(0f, 0f, wF, hF, bgPaint)
+            }
+            else -> canvas.drawColor(opt.bgColor)
+        }
+
+        val effSpacing = if (opt.gradientMode == 1) 0 else opt.spacingPx
+        val halfGap = effSpacing * 0.5f
+        val padOuter = if (opt.styleTemplateIdx == 4) max(effSpacing.toFloat(), wF * 0.035f)
+            else if (opt.styleTemplateIdx == 5) max(effSpacing.toFloat(), wF * 0.015f)
+            else effSpacing.toFloat()
+        val topExtra = if (opt.styleTemplateIdx == 5) hF * 0.068f else 0f
+        val botExtra = when (opt.styleTemplateIdx) {
+            4 -> hF * 0.095f
+            5 -> hF * 0.068f
+            else -> 0f
+        }
+        val innerW = (outW - padOuter * 2f).coerceAtLeast(10f)
+        val innerH = (outH - padOuter * 2f - topExtra - botExtra).coerceAtLeast(10f)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val emptyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#242630") }
+        val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#8A8D9A")
+            textSize = max(18f, outW * 0.032f)
+            textAlign = Paint.Align.CENTER
+        }
+
+        val strength = (opt.gradientStrength.coerceIn(0, 100) / 100f)
+        val isBlendMode = (opt.gradientMode == 1 && strength > 0.01f)
+
+        for ((i, slot) in template.slots.withIndex()) {
+            val dst = RectF(
+                padOuter + slot.left * innerW + halfGap,
+                padOuter + topExtra + slot.top * innerH + halfGap,
+                padOuter + slot.right * innerW - halfGap,
+                padOuter + topExtra + slot.bottom * innerH - halfGap
+            )
+            if (dst.width() <= 2f || dst.height() <= 2f) continue
+
+            val bmp = if (i < bitmaps.size) bitmaps[i] else null
+            if (isBlendMode && bmp != null) {
+                // Soft gradient feathering on shared inner edges so photos blend smoothly into each other
+                val overlap = min(dst.width(), dst.height()) * (0.08f * strength)
+                val ext = RectF(
+                    max(padOuter, dst.left - if (slot.left > 0.01f) overlap else 0f),
+                    max(padOuter + topExtra, dst.top - if (slot.top > 0.01f) overlap else 0f),
+                    min(outW - padOuter, dst.right + if (slot.right < 0.99f) overlap else 0f),
+                    min(outH - padOuter - botExtra, dst.bottom + if (slot.bottom < 0.99f) overlap else 0f)
+                )
+                val layer = canvas.saveLayer(ext, null)
+                val srcRect = centerCropRect(bmp.width, bmp.height, ext.width() / ext.height())
+                canvas.drawBitmap(bmp, srcRect, ext, paint)
+
+                val pFade = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
+                val featherW = ext.width() * (0.16f + 0.16f * strength)
+                val featherH = ext.height() * (0.16f + 0.16f * strength)
+                if (slot.left > 0.01f) {
+                    pFade.shader = LinearGradient(ext.left, 0f, ext.left + featherW, 0f, Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP)
+                    canvas.drawRect(ext.left, ext.top, ext.left + featherW, ext.bottom, pFade)
+                }
+                if (slot.right < 0.99f) {
+                    pFade.shader = LinearGradient(ext.right - featherW, 0f, ext.right, 0f, Color.BLACK, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+                    canvas.drawRect(ext.right - featherW, ext.top, ext.right, ext.bottom, pFade)
+                }
+                if (slot.top > 0.01f) {
+                    pFade.shader = LinearGradient(0f, ext.top, 0f, ext.top + featherH, Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP)
+                    canvas.drawRect(ext.left, ext.top, ext.right, ext.top + featherH, pFade)
+                }
+                if (slot.bottom < 0.99f) {
+                    pFade.shader = LinearGradient(0f, ext.bottom - featherH, 0f, ext.bottom, Color.BLACK, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+                    canvas.drawRect(ext.left, ext.bottom - featherH, ext.right, ext.bottom, pFade)
+                }
+                canvas.restoreToCount(layer)
+            } else {
+                val save = canvas.save()
+                if (opt.cornerRadiusPx > 0.5f) {
+                    val clip = Path().apply { addRoundRect(dst, opt.cornerRadiusPx, opt.cornerRadiusPx, Path.Direction.CW) }
+                    canvas.clipPath(clip)
+                } else {
+                    canvas.clipRect(dst)
+                }
+                if (bmp != null) {
+                    val srcRect = centerCropRect(bmp.width, bmp.height, dst.width() / dst.height())
+                    canvas.drawBitmap(bmp, srcRect, dst, paint)
+                } else {
+                    canvas.drawRect(dst, emptyPaint)
+                    canvas.drawText("${i + 1}", dst.centerX(), dst.centerY() + txtPaint.textSize * 0.35f, txtPaint)
+                }
+                canvas.restoreToCount(save)
+
+                // Gold hairline accent for Sinematik Dark / Golden Luxury
+                if (opt.styleTemplateIdx == 2 || opt.styleTemplateIdx == 6) {
+                    val pStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.argb(145, 212, 167, 44)
+                        style = Paint.Style.STROKE
+                        strokeWidth = max(1.5f, outW * 0.0025f)
+                    }
+                    if (opt.cornerRadiusPx > 0.5f) canvas.drawRoundRect(dst, opt.cornerRadiusPx, opt.cornerRadiusPx, pStroke)
+                    else canvas.drawRect(dst, pStroke)
+                }
+            }
+        }
+
+        // 2. Atmospheric Gradient Overlay across collage (modes 2, 3, 4, 5)
+        if (opt.gradientMode in 2..5 && strength > 0.01f) {
+            val ovCol = when (opt.gradientMode) {
+                2 -> Color.rgb(10, 10, 16)
+                3 -> Color.rgb(212, 167, 44)
+                4 -> Color.rgb(245, 218, 200)
+                else -> Color.rgb(255, 255, 255)
+            }
+            val aEdge = (145f * strength).toInt().coerceIn(0, 210)
+            val pOv = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    wF * 0.5f, hF * 0.5f, max(wF, hF) * 0.72f,
+                    intArrayOf(Color.argb(0, Color.red(ovCol), Color.green(ovCol), Color.blue(ovCol)),
+                        Color.argb((aEdge * 0.35f).toInt(), Color.red(ovCol), Color.green(ovCol), Color.blue(ovCol)),
+                        Color.argb(aEdge, Color.red(ovCol), Color.green(ovCol), Color.blue(ovCol))),
+                    floatArrayOf(0.45f, 0.78f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            canvas.drawRect(0f, 0f, wF, hF, pOv)
+        }
+
+        // 3. Film 35mm sprockets overlay
+        if (opt.styleTemplateIdx == 5) {
+            drawFilmSprockets(canvas, wF, hF, hF * 0.068f)
+        }
+
+        // 4. Optional Banner overlay
+        if (opt.showBanner && opt.bannerText.isNotBlank()) {
+            val light = (opt.bgColor == Color.WHITE || opt.styleTemplateIdx == 3 || opt.styleTemplateIdx == 4 || opt.styleTemplateIdx == 7 || opt.gradientMode == 4 || opt.gradientMode == 5)
+            val bPos = if (opt.styleTemplateIdx == 4) 2 else 0
+            drawContinuousBanner(canvas, wF, hF, opt.bannerText, bPos, light)
+        }
+
         return out
     }
 }
