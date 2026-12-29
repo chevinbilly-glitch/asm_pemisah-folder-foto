@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
@@ -14,6 +15,7 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewConfiguration
 import android.widget.ImageView
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -262,50 +264,226 @@ class ColorWheelView(context: Context) : View(context) {
 }
 
 class ZoomImageView(context: Context) : ImageView(context) {
-    private var zoomScale = 1f
-    private var posX = 0f
-    private var posY = 0f
-    private var lastX = 0f
-    private var lastY = 0f
+    var onHoldCompareChanged: ((Boolean) -> Unit)? = null
+    var onSingleTap: (() -> Unit)? = null
+
+    private val drawMatrix = Matrix()
+    private val matVals = FloatArray(9)
+    private var baseScale = 1f
+    private var minZoom = 1f
+    private var maxZoom = 8f
+
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var downX = 0f
+    private var downY = 0f
+    private var isDragging = false
+    private var isHoldingCompare = false
+    private var hasInitializedBounds = false
+    private var lastBmpW = 0
+    private var lastBmpH = 0
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+
+    private val holdRunnable = Runnable {
+        if (!isDragging && !scaleDetector.isInProgress) {
+            isHoldingCompare = true
+            onHoldCompareChanged?.invoke(true)
+        }
+    }
+
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            cancelHoldCompare()
+            return true
+        }
+
         override fun onScale(detector: ScaleGestureDetector): Boolean {
-            zoomScale = (zoomScale * detector.scaleFactor).coerceIn(1f, 10f)
-            applyTransform()
+            val curZoom = currentZoom()
+            val targetZoom = (curZoom * detector.scaleFactor).coerceIn(minZoom, maxZoom)
+            val deltaFactor = targetZoom / curZoom
+            if (deltaFactor != 1f) {
+                drawMatrix.postScale(deltaFactor, deltaFactor, detector.focusX, detector.focusY)
+                clampMatrix()
+                imageMatrix = drawMatrix
+            }
             return true
         }
     })
+
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            if (!isHoldingCompare) onSingleTap?.invoke()
+            return true
+        }
+
         override fun onDoubleTap(e: MotionEvent): Boolean {
-            zoomScale = if (zoomScale > 1.5f) 1f else 3f
-            posX = 0f; posY = 0f
-            applyTransform()
+            cancelHoldCompare()
+            val cur = currentZoom()
+            if (cur > 1.35f) {
+                fitToView()
+            } else {
+                val factor = 3.0f / cur
+                drawMatrix.postScale(factor, factor, e.x, e.y)
+                clampMatrix()
+                imageMatrix = drawMatrix
+            }
             return true
         }
     })
 
-    init { scaleType = ScaleType.FIT_CENTER }
+    init {
+        scaleType = ScaleType.MATRIX
+        isClickable = true
+    }
 
-    private fun applyTransform() {
-        scaleX = zoomScale; scaleY = zoomScale
-        translationX = posX; translationY = posY
+    fun resetZoom() {
+        hasInitializedBounds = false
+        fitToView()
+    }
+
+    override fun setImageBitmap(bm: Bitmap?) {
+        val prevW = lastBmpW
+        val prevH = lastBmpH
+        super.setImageBitmap(bm)
+        if (bm == null) {
+            lastBmpW = 0; lastBmpH = 0; hasInitializedBounds = false
+            return
+        }
+        val aspectChanged = prevW == 0 || prevH == 0 ||
+            kotlin.math.abs((bm.width.toFloat() / bm.height) - (prevW.toFloat() / prevH)) > 0.03f
+        val scaleRatio = if (prevW > 0 && !aspectChanged) prevW.toFloat() / bm.width.toFloat() else 1f
+        lastBmpW = bm.width
+        lastBmpH = bm.height
+        if (!hasInitializedBounds || aspectChanged) {
+            fitToView()
+        } else if (scaleRatio != 1f) {
+            // Preserve exact zoom & pan viewport when switching between 720px drag and 1600px final bitmap
+            drawMatrix.preScale(scaleRatio, scaleRatio)
+            baseScale *= scaleRatio
+            clampMatrix()
+            imageMatrix = drawMatrix
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) fitToView()
+    }
+
+    private fun fitToView() {
+        val d = drawable ?: return
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        val dw = d.intrinsicWidth.toFloat()
+        val dh = d.intrinsicHeight.toFloat()
+        if (vw <= 0f || vh <= 0f || dw <= 0f || dh <= 0f) return
+        val s = min(vw / dw, vh / dh)
+        baseScale = s
+        val dx = (vw - dw * s) * 0.5f
+        val dy = (vh - dh * s) * 0.5f
+        drawMatrix.reset()
+        drawMatrix.postScale(s, s)
+        drawMatrix.postTranslate(dx, dy)
+        imageMatrix = drawMatrix
+        hasInitializedBounds = true
+    }
+
+    private fun currentScale(): Float {
+        drawMatrix.getValues(matVals)
+        return matVals[Matrix.MSCALE_X].coerceAtLeast(0.0001f)
+    }
+
+    private fun currentZoom(): Float = (currentScale() / baseScale.coerceAtLeast(0.0001f)).coerceAtLeast(1f)
+
+    private fun clampMatrix() {
+        val d = drawable ?: return
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        val rect = RectF(0f, 0f, d.intrinsicWidth.toFloat(), d.intrinsicHeight.toFloat())
+        drawMatrix.mapRect(rect)
+        var dx = 0f
+        var dy = 0f
+        if (rect.width() <= vw) {
+            dx = (vw - rect.width()) * 0.5f - rect.left
+        } else {
+            if (rect.left > 0f) dx = -rect.left
+            else if (rect.right < vw) dx = vw - rect.right
+        }
+        if (rect.height() <= vh) {
+            dy = (vh - rect.height()) * 0.5f - rect.top
+        } else {
+            if (rect.top > 0f) dy = -rect.top
+            else if (rect.bottom < vh) dy = vh - rect.bottom
+        }
+        if (dx != 0f || dy != 0f) drawMatrix.postTranslate(dx, dy)
+    }
+
+    private fun cancelHoldCompare() {
+        removeCallbacks(holdRunnable)
+        if (isHoldingCompare) {
+            isHoldingCompare = false
+            onHoldCompareChanged?.invoke(false)
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        parent?.requestDisallowInterceptTouchEvent(true)
         scaleDetector.onTouchEvent(event)
         gestureDetector.onTouchEvent(event)
+
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> { lastX = event.rawX; lastY = event.rawY }
+            MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
+                lastTouchX = event.x
+                lastTouchY = event.y
+                downX = event.x
+                downY = event.y
+                isDragging = false
+                removeCallbacks(holdRunnable)
+                postDelayed(holdRunnable, 180L)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                cancelHoldCompare()
+                isDragging = false
+            }
             MotionEvent.ACTION_MOVE -> {
-                if (!scaleDetector.isInProgress && zoomScale > 1.05f) {
-                    posX += event.rawX - lastX
-                    posY += event.rawY - lastY
-                    val limX = width * (zoomScale - 1f) * 0.5f
-                    val limY = height * (zoomScale - 1f) * 0.5f
-                    posX = posX.coerceIn(-limX, limX)
-                    posY = posY.coerceIn(-limY, limY)
-                    applyTransform()
+                val pIdx = event.findPointerIndex(activePointerId)
+                if (pIdx >= 0) {
+                    val x = event.getX(pIdx)
+                    val y = event.getY(pIdx)
+                    if (!scaleDetector.isInProgress && event.pointerCount == 1) {
+                        val moved = hypot(x - downX, y - downY)
+                        if (moved > touchSlop) {
+                            isDragging = true
+                            cancelHoldCompare()
+                        }
+                        if (currentZoom() > 1.01f && !isHoldingCompare) {
+                            drawMatrix.postTranslate(x - lastTouchX, y - lastTouchY)
+                            clampMatrix()
+                            imageMatrix = drawMatrix
+                        }
+                    }
+                    lastTouchX = x
+                    lastTouchY = y
                 }
-                lastX = event.rawX; lastY = event.rawY
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val upIdx = event.actionIndex
+                val upId = event.getPointerId(upIdx)
+                if (upId == activePointerId) {
+                    val newIdx = if (upIdx == 0) 1 else 0
+                    if (newIdx < event.pointerCount) {
+                        activePointerId = event.getPointerId(newIdx)
+                        lastTouchX = event.getX(newIdx)
+                        lastTouchY = event.getY(newIdx)
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                isDragging = false
+                cancelHoldCompare()
             }
         }
         return true
@@ -397,5 +575,169 @@ class MaskPaintView(context: Context) : View(context) {
         }
         c.restore()
         return bmp
+    }
+}
+
+
+class LightroomSliderView(context: Context) : View(context) {
+    var label: String = ""
+    var minVal: Int = -100
+    var maxVal: Int = 100
+    var defaultVal: Int = 0
+    var isExposureFormat: Boolean = false
+    var value: Int = 0
+        set(v) {
+            field = v.coerceIn(minVal, maxVal)
+            invalidate()
+        }
+    var onValueChanged: ((Int) -> Unit)? = null
+    var onValueCommitted: ((Int) -> Unit)? = null
+
+    private val d = resources.displayMetrics.density
+    private val pLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#D4D6DE")
+        textSize = 13f * d
+    }
+    private val pVal = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E6E8F0")
+        textSize = 13f * d
+        textAlign = Paint.Align.RIGHT
+    }
+    private val pUnderline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#2589FF")
+        strokeWidth = 2f * d
+    }
+    private val pTrack = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#4C4E58")
+        strokeWidth = 2.2f * d
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val pActive = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E6E8F0")
+        strokeWidth = 2.6f * d
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val pThumbFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#18181E")
+        style = Paint.Style.FILL
+    }
+    private val pThumbRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 2.4f * d
+    }
+    private val dblTapDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            value = defaultVal
+            onValueChanged?.invoke(value)
+            onValueCommitted?.invoke(value)
+            return true
+        }
+    })
+    private var dragging = false
+    private var startX = 0f
+    private var startY = 0f
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        setMeasuredDimension(w, (58f * d).toInt())
+    }
+
+    private fun formattedValue(): String {
+        return if (isExposureFormat) {
+            val ev = value / 25.0
+            val sign = if (ev > 0.005) "+ " else if (ev < -0.005) "- " else ""
+            sign + String.format(Locale("id", "ID"), "%.2f", kotlin.math.abs(ev))
+        } else {
+            when {
+                value > 0 -> "+ $value"
+                value < 0 -> "- ${-value}"
+                else -> "0"
+            }
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val padX = 14f * d
+        val w = width.toFloat()
+        val labelY = 18f * d
+        canvas.drawText(label, padX, labelY, pLabel)
+
+        val vText = formattedValue()
+        val rightX = w - padX
+        canvas.drawText(vText, rightX, labelY, pVal)
+        val tw = pVal.measureText(vText).coerceAtLeast(22f * d)
+        val uY = labelY + 5f * d
+        pUnderline.color = if (value != defaultVal) Color.parseColor("#2589FF") else Color.parseColor("#3B82F6")
+        canvas.drawLine(rightX - tw, uY, rightX, uY, pUnderline)
+
+        val trackY = 40f * d
+        val leftX = padX
+        val span = (rightX - leftX).coerceAtLeast(1f)
+        canvas.drawLine(leftX, trackY, rightX, trackY, pTrack)
+
+        val normVal = (value - minVal).toFloat() / (maxVal - minVal).coerceAtLeast(1).toFloat()
+        val thumbX = leftX + normVal * span
+        val normZero = (defaultVal - minVal).toFloat() / (maxVal - minVal).coerceAtLeast(1).toFloat()
+        val zeroX = leftX + normZero * span
+
+        // Subtle zero tick
+        canvas.drawLine(zeroX, trackY - 4f * d, zeroX, trackY + 4f * d, pTrack)
+        // Active track segment between zero and thumb
+        canvas.drawLine(zeroX, trackY, thumbX, trackY, pActive)
+        // Hollow white Lightroom thumb ring
+        val r = 10.5f * d
+        canvas.drawCircle(thumbX, trackY, r, pThumbFill)
+        canvas.drawCircle(thumbX, trackY, r, pThumbRing)
+    }
+
+    private fun updateFromX(x: Float) {
+        val padX = 14f * d
+        val span = (width - padX * 2f).coerceAtLeast(1f)
+        val frac = ((x - padX) / span).coerceIn(0f, 1f)
+        val nv = (minVal + kotlin.math.round(frac * (maxVal - minVal))).toInt().coerceIn(minVal, maxVal)
+        if (nv != value) {
+            value = nv
+            onValueChanged?.invoke(nv)
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        dblTapDetector.onTouchEvent(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                startX = event.x; startY = event.y
+                dragging = false
+                // Tap on top-right value area resets to default
+                if (event.y < 26f * d && event.x > width - 80f * d) {
+                    value = defaultVal
+                    onValueChanged?.invoke(value)
+                    onValueCommitted?.invoke(value)
+                    return true
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!dragging && kotlin.math.abs(event.x - startX) > 6f * d && kotlin.math.abs(event.x - startX) >= kotlin.math.abs(event.y - startY)) {
+                    dragging = true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                if (dragging) updateFromX(event.x)
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (dragging) {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    dragging = false
+                    onValueCommitted?.invoke(value)
+                } else if (event.y >= 26f * d) {
+                    updateFromX(event.x)
+                    onValueCommitted?.invoke(value)
+                }
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
     }
 }
