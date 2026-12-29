@@ -278,7 +278,7 @@ class ZoomImageView(context: Context) : ImageView(context) {
     private val matVals = FloatArray(9)
     private var baseScale = 1f
     private var minZoom = 1f
-    private var maxZoom = 8f
+    private var maxZoom = 14f
 
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var lastTouchX = 0f

@@ -601,26 +601,43 @@ object PhotoEngine {
     }
 
     fun computeBlurScore(bmp: Bitmap): Double {
-        val sw = min(220, bmp.width)
+        val sw = min(320, bmp.width)
         val sh = max(1, (bmp.height * (sw.toFloat() / bmp.width)).roundToInt())
         val small = Bitmap.createScaledBitmap(bmp, sw, sh, true)
         val px = IntArray(sw * sh)
         small.getPixels(px, 0, sw, 0, 0, sw, sh)
+        if (small != bmp) small.recycle()
         val lum = DoubleArray(sw * sh) { i ->
             val c = px[i]
             0.299 * ((c shr 16) and 0xFF) + 0.587 * ((c shr 8) and 0xFF) + 0.114 * (c and 0xFF)
         }
-        var sum = 0.0; var sumSq = 0.0; var count = 0
-        for (y in 1 until sh - 1) {
-            val off = y * sw
-            for (x in 1 until sw - 1) {
-                val lap = 4.0 * lum[off + x] - lum[off + x - 1] - lum[off + x + 1] - lum[off + x - sw] - lum[off + x + sw]
-                sum += lap; sumSq += lap * lap; count++
+        fun regionVar(x0: Int, y0: Int, x1: Int, y1: Int): Double {
+            val sx0 = max(1, x0); val sy0 = max(1, y0)
+            val sx1 = min(sw - 1, x1); val sy1 = min(sh - 1, y1)
+            if (sx1 <= sx0 || sy1 <= sy0) return 0.0
+            var s = 0.0; var sq = 0.0; var n = 0
+            for (y in sy0 until sy1) {
+                val off = y * sw
+                for (x in sx0 until sx1) {
+                    val lap = 4.0 * lum[off + x] - lum[off + x - 1] - lum[off + x + 1] - lum[off + x - sw] - lum[off + x + sw]
+                    s += lap; sq += lap * lap; n++
+                }
+            }
+            if (n == 0) return 0.0
+            val m = s / n
+            return max(0.0, (sq / n) - m * m)
+        }
+        // Center-weighted subject focus + 3x3 top-region check (prevents sharp bokeh portraits from being flagged as blur)
+        val centerScore = regionVar((sw * 0.22).toInt(), (sh * 0.20).toInt(), (sw * 0.78).toInt(), (sh * 0.80).toInt())
+        val tiles = DoubleArray(9)
+        var tIdx = 0
+        for (ry in 0..2) {
+            for (rx in 0..2) {
+                tiles[tIdx++] = regionVar(rx * sw / 3, ry * sh / 3, (rx + 1) * sw / 3, (ry + 1) * sh / 3)
             }
         }
-        if (small != bmp) small.recycle()
-        if (count == 0) return 0.0
-        val mean = sum / count
-        return max(0.0, (sumSq / count) - mean * mean)
+        tiles.sortDescending()
+        val top3Avg = (tiles[0] + tiles[1] + tiles[2]) / 3.0
+        return max(centerScore, top3Avg * 0.85)
     }
 }

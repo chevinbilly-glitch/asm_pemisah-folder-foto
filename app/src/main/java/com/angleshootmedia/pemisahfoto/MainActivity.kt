@@ -164,6 +164,12 @@ class MainActivity : AppCompatActivity() {
     private var igSwapSlot = -1
     private var igSplitRenderJob: Job? = null
     private var igCollageRenderJob: Job? = null
+    private var igExportQualityIdx = 2 // 0=Standar 90%, 1=HD 96%, 2=Tertinggi Ultra HD 100%
+    private val igEditBmpCache = android.util.LruCache<String, Bitmap>(24)
+    private val igSplitRenderGen = AtomicInteger(0)
+    private val igCollageRenderGen = AtomicInteger(0)
+    private var splitTargetKbIdx = 0 // 0=Otomatis, 1=150KB, 2=300KB, 3=500KB, 4=1000KB, 5=2000KB, 6=Custom
+    private var etSplitTargetKb: EditText? = null
 
     // --- 04 EDITOR (LIGHTROOM MOBILE STYLE) STATE ---
     private val edLibrary = mutableListOf<Uri>()
@@ -392,25 +398,26 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(pageContainer)
 
-        // Bottom 5-tab navigation bar
+        // Bottom 4-tab navigation bar: Logo + Name (no numbers), order: Kompres Foto | Editor | Grid IG | Pengaturan
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#13131A"))
-            setPadding(dp(4), dp(6), dp(4), dp(8))
+            setPadding(dp(6), dp(6), dp(6), dp(8))
         }
-        val labels = arrayOf("01\nPISAH", "02\nJADWAL", "03\nGRID IG", "04\nEDITOR", "05\nSETELAN")
-        for (i in 0..4) {
-            val idx = i
+        val navOrder = intArrayOf(0, 3, 2, 4)
+        val navLabels = arrayOf("🗜\nKompres Foto", "🎨\nEditor", "⊞\nGrid IG", "⚙\nPengaturan")
+        for (slot in navOrder.indices) {
+            val targetPage = navOrder[slot]
             val btn = TextView(this).apply {
-                text = labels[i]
+                text = navLabels[slot]
                 gravity = Gravity.CENTER
-                textSize = 10f
+                textSize = 10.5f
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(0, dp(6), 0, dp(6))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener { switchTab(idx) }
+                setOnClickListener { switchTab(targetPage) }
             }
-            navBtns[i] = btn
+            navBtns[targetPage] = btn
             nav.addView(btn)
         }
         mainNavBarView = nav
@@ -481,7 +488,7 @@ class MainActivity : AppCompatActivity() {
         if (idx == 4) refreshPerfInfo()
     }
 
-    // ==================== 01 PISAH & KOMPRES ====================
+    // ==================== KOMPRES & PISAH FOTO ====================
     private fun buildSplitPage(): View {
         val sv = ScrollView(this).apply { setBackgroundColor(bgDark) }
         val col = LinearLayout(this).apply {
@@ -489,7 +496,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(10), dp(12), dp(16))
         }
         val card = makeCard()
-        card.addView(sectionTitle("PEMISAH FOLDER, KOMPRES & SCAN BLUR"))
+        card.addView(sectionTitle("KOMPRES FOTO, PISAH FOLDER & SCAN BLUR"))
         tvSplitSrc = makeInfoLine("Sumber: Belum dipilih")
         tvSplitOut = makeInfoLine("Tujuan: Belum dipilih")
         card.addView(tvSplitSrc)
@@ -510,12 +517,44 @@ class MainActivity : AppCompatActivity() {
         etSplitPrefix = makeInput("ASM_", InputType.TYPE_CLASS_TEXT)
         card.addView(etSplitPrefix)
 
-        val qLabel = fieldLabel("Kualitas JPG: 90%")
+        // Target Ukuran File Akurat (KB / MB)
+        card.addView(fieldLabel("Target Ukuran File (Akurat walaupun foto asli HD)"))
+        val targetNames = arrayOf("Otomatis (Ikuti Kualitas)", "150 KB", "300 KB", "500 KB", "1 MB (1000 KB)", "2 MB (2000 KB)", "Custom KB...")
+        val targetScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(0, dp(2), 0, dp(6)) }
+        val targetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val targetBtns = Array<TextView?>(targetNames.size) { null }
+        val customKbWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(0, 0, 0, dp(6)) }
+        etSplitTargetKb = makeInput("Masukkan target KB (mis. 450)", InputType.TYPE_CLASS_NUMBER).apply { setText("500") }
+        customKbWrap.addView(etSplitTargetKb)
+        fun styleTargetBtns() {
+            for (i in targetBtns.indices) {
+                val a = (i == splitTargetKbIdx)
+                targetBtns[i]?.setTextColor(if (a) Color.parseColor("#101014") else textPri)
+                targetBtns[i]?.background = roundBg(if (a) gold else Color.parseColor("#1B1C26"), 14f, if (a) gold else Color.parseColor("#353746"), 1)
+            }
+            customKbWrap.visibility = if (splitTargetKbIdx == 6) View.VISIBLE else View.GONE
+        }
+        for (i in targetNames.indices) {
+            val idx = i
+            val b = TextView(this).apply {
+                text = targetNames[i]; textSize = 11f; typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(11), dp(7), dp(11), dp(7))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) }
+                setOnClickListener { splitTargetKbIdx = idx; styleTargetBtns() }
+            }
+            targetBtns[i] = b; targetRow.addView(b)
+        }
+        styleTargetBtns()
+        targetScroll.addView(targetRow)
+        card.addView(targetScroll)
+        card.addView(customKbWrap)
+
+        val qLabel = fieldLabel("Kualitas JPG (jika Target Ukuran = Otomatis): 90%")
         sbSplitQuality = SeekBar(this).apply {
             max = 100; progress = 90
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                    qLabel.text = "Kualitas JPG: ${max(30, p)}%"
+                    qLabel.text = "Kualitas JPG (jika Target Ukuran = Otomatis): ${max(30, p)}%"
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
                 override fun onStopTrackingTouch(s: SeekBar?) {}
@@ -525,26 +564,81 @@ class MainActivity : AppCompatActivity() {
         card.addView(sbSplitQuality)
 
         cbSplitBlur = CheckBox(this).apply {
-            text = "Pisahkan foto blur otomatis (Skor < 45)"
+            text = "Pisahkan foto blur otomatis (Deteksi Fokus Pintar)"
             setTextColor(textPri)
             textSize = 12f
         }
         card.addView(cbSplitBlur)
+        card.addView(TextView(this).apply {
+            text = "⚠ Catatan: Jika Pisah Blur Otomatis diaktifkan, setiap foto akan dianalisis ketajamannya sehingga proses menyalin menjadi lebih lambat."
+            setTextColor(Color.parseColor("#F59E0B"))
+            textSize = 11f
+            setPadding(dp(4), dp(2), dp(4), dp(6))
+        })
 
         val btnRun = makeBtn("MULAI PROSES TURBO", true) { startSplitBatch() }
-        card.addView(btnRun, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply { topMargin = dp(8) })
+        card.addView(btnRun, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply { topMargin = dp(4) })
 
         pbSplit = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; progress = 0
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(10)).apply { topMargin = dp(10) }
         }
-        tvSplitLog = makeInfoLine("Siap memproses. Kecepatan otomatis menyesuaikan spek HP.")
+        tvSplitLog = makeInfoLine("Siap memproses. Mode salin paralel berkecepatan tinggi aktif.")
         card.addView(pbSplit)
         card.addView(tvSplitLog)
 
         col.addView(card)
         sv.addView(col)
         return sv
+    }
+
+    private fun compressToTargetBytes(rawBytes: ByteArray, targetBytes: Int): ByteArray {
+        if (rawBytes.size <= targetBytes) return rawBytes
+        var curBmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return rawBytes
+        try {
+            val baos = ByteArrayOutputStream(min(rawBytes.size, targetBytes + 32768))
+            var bestBytes: ByteArray? = null
+            for (scalePass in 0..3) {
+                // Binary search JPEG quality 14..98 (6 iterations)
+                var lo = 14
+                var hi = 98
+                var passBest: ByteArray? = null
+                while (lo <= hi) {
+                    val mid = (lo + hi) ushr 1
+                    baos.reset()
+                    curBmp.compress(Bitmap.CompressFormat.JPEG, mid, baos)
+                    val sz = baos.size()
+                    if (sz <= targetBytes) {
+                        passBest = baos.toByteArray()
+                        lo = mid + 1
+                    } else {
+                        hi = mid - 1
+                    }
+                }
+                if (passBest != null) {
+                    bestBytes = passBest
+                    break
+                }
+                // Still larger than target even at quality 14 -> proportionally downscale high-res photo!
+                baos.reset()
+                curBmp.compress(Bitmap.CompressFormat.JPEG, 28, baos)
+                val curSz = baos.size().coerceAtLeast(targetBytes + 1)
+                val ratio = kotlin.math.sqrt(targetBytes.toDouble() / curSz.toDouble()).toFloat().coerceIn(0.42f, 0.85f) * 0.92f
+                val nw = max(320, (curBmp.width * ratio).roundToInt())
+                val nh = max(320, (curBmp.height * ratio).roundToInt())
+                val scaled = Bitmap.createScaledBitmap(curBmp, nw, nh, true)
+                curBmp.recycle()
+                curBmp = scaled
+                if (scalePass == 3) {
+                    baos.reset()
+                    curBmp.compress(Bitmap.CompressFormat.JPEG, 40, baos)
+                    bestBytes = baos.toByteArray()
+                }
+            }
+            return bestBytes ?: rawBytes
+        } finally {
+            if (!curBmp.isRecycled) curBmp.recycle()
+        }
     }
 
     private fun startSplitBatch() {
@@ -554,9 +648,20 @@ class MainActivity : AppCompatActivity() {
         val prefix = etSplitPrefix?.text?.toString()?.trim() ?: ""
         val quality = max(30, sbSplitQuality?.progress ?: 90)
         val checkBlur = cbSplitBlur?.isChecked == true
-        val threads = getRecommendedThreads()
+        val targetKb = when (splitTargetKbIdx) {
+            1 -> 150
+            2 -> 300
+            3 -> 500
+            4 -> 1000
+            5 -> 2000
+            6 -> (etSplitTargetKb?.text?.toString()?.toIntOrNull() ?: 500).coerceIn(30, 20000)
+            else -> 0
+        }
+        val targetBytes = targetKb * 1024
+        val threads = max(4, min(8, getRecommendedThreads() * 2))
 
-        tvSplitLog?.text = "Memindai file... (Mode $threads thread)"
+        val modeLabel = if (targetKb > 0) "Target ${targetKb} KB" else if (quality < 98) "Kualitas ${quality}%" else "Salin Turbo Langsung"
+        tvSplitLog?.text = "Memindai file... ($modeLabel • $threads thread)"
         pbSplit?.progress = 0
 
         uiScope.launch {
@@ -576,59 +681,78 @@ class MainActivity : AppCompatActivity() {
             val done = AtomicInteger(0)
             val blurCnt = AtomicInteger(0)
             val sem = Semaphore(threads)
-            val blurDir = if (checkBlur) (outRoot.findFile("BLUR") ?: outRoot.createDirectory("BLUR")) else null
 
             withContext(Dispatchers.IO) {
-                val folderCache = mutableMapOf<Int, DocumentFile?>()
+                // Pre-create all batch directories upfront to eliminate lock contention during parallel copy!
+                val totalBatches = (files.size + perFolder - 1) / perFolder
+                val existingDirs = outRoot.listFiles().filter { it.isDirectory }.associateBy { it.name ?: "" }
+                val batchDirs = Array<DocumentFile>(totalBatches) { b ->
+                    val name = "Batch_${String.format("%02d", b + 1)}"
+                    existingDirs[name] ?: outRoot.createDirectory(name) ?: outRoot
+                }
+                val blurDir = if (checkBlur) (existingDirs["BLUR"] ?: outRoot.createDirectory("BLUR")) else null
+                val directCopyFast = (targetBytes == 0 && quality >= 98 && !checkBlur)
+
                 files.mapIndexed { idx, doc ->
                     async {
                         sem.withPermit {
                             try {
-                                val bytes = contentResolver.openInputStream(doc.uri)?.use { it.readBytes() } ?: return@withPermit
-                                val isBlur = if (checkBlur) {
-                                    val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                                    val score = if (bmp != null) PhotoEngine.computeBlurScore(bmp) else 999.0
-                                    bmp?.recycle()
-                                    score < 45.0
-                                } else false
-
-                                val targetDir = if (isBlur && blurDir != null) {
-                                    blurCnt.incrementAndGet()
-                                    blurDir
-                                } else {
-                                    val fIdx = (idx / perFolder) + 1
-                                    synchronized(folderCache) {
-                                        folderCache.getOrPut(fIdx) {
-                                            val name = "Batch_${String.format("%02d", fIdx)}"
-                                            outRoot.findFile(name) ?: outRoot.createDirectory(name)
-                                        }
-                                    } ?: outRoot
-                                }
-
                                 val outName = if (prefix.isNotEmpty()) "${prefix}${String.format("%04d", idx + 1)}.jpg" else (doc.name ?: "foto_${idx + 1}.jpg")
-                                val outBytes = if (quality < 98) {
-                                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                    if (bmp != null) {
-                                        val baos = ByteArrayOutputStream()
-                                        bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
-                                        bmp.recycle()
-                                        baos.toByteArray()
-                                    } else bytes
-                                } else bytes
+                                if (directCopyFast) {
+                                    // Ultra-fast 128 KB streaming copy with zero RAM bitmap decode
+                                    val targetDir = batchDirs[(idx / perFolder).coerceIn(0, batchDirs.lastIndex)]
+                                    val newFile = targetDir.createFile("image/jpeg", outName)
+                                    if (newFile != null) {
+                                        contentResolver.openInputStream(doc.uri)?.use { inp ->
+                                            contentResolver.openOutputStream(newFile.uri)?.use { outS ->
+                                                inp.copyTo(outS, 131072)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    val bytes = contentResolver.openInputStream(doc.uri)?.use { it.readBytes() } ?: return@withPermit
+                                    val isBlur = if (checkBlur) {
+                                        val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                                        val score = if (bmp != null) PhotoEngine.computeBlurScore(bmp) else 999.0
+                                        bmp?.recycle()
+                                        score < 45.0
+                                    } else false
 
-                                val newFile = targetDir.createFile("image/jpeg", outName)
-                                if (newFile != null) {
-                                    contentResolver.openOutputStream(newFile.uri)?.use { it.write(outBytes) }
+                                    val targetDir = if (isBlur && blurDir != null) {
+                                        blurCnt.incrementAndGet()
+                                        blurDir
+                                    } else {
+                                        batchDirs[(idx / perFolder).coerceIn(0, batchDirs.lastIndex)]
+                                    }
+
+                                    val outBytes = when {
+                                        targetBytes > 0 -> compressToTargetBytes(bytes, targetBytes)
+                                        quality < 98 -> {
+                                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                            if (bmp != null) {
+                                                val baos = ByteArrayOutputStream(bytes.size / 2)
+                                                bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                                                bmp.recycle()
+                                                baos.toByteArray()
+                                            } else bytes
+                                        }
+                                        else -> bytes
+                                    }
+
+                                    val newFile = targetDir.createFile("image/jpeg", outName)
+                                    if (newFile != null) {
+                                        contentResolver.openOutputStream(newFile.uri)?.use { it.write(outBytes) }
+                                    }
                                 }
                             } catch (_: Exception) {}
                             val d = done.incrementAndGet()
-                            if (d % 5 == 0 || d == files.size) {
+                            if (d % 4 == 0 || d == files.size) {
                                 val elapsed = max(0.1, (System.currentTimeMillis() - t0) / 1000.0)
                                 val fps = d / elapsed
                                 withContext(Dispatchers.Main) {
                                     pbSplit?.progress = (d * 100) / files.size
-                                    tvSplitLog?.text = "Selesai $d / ${files.size} • Blur: ${blurCnt.get()} • ${String.format("%.1f", fps)} foto/dtk"
+                                    tvSplitLog?.text = "Selesai $d / ${files.size} ($modeLabel) • Blur: ${blurCnt.get()} • ${String.format("%.1f", fps)} foto/dtk"
                                 }
                             }
                         }
@@ -636,7 +760,7 @@ class MainActivity : AppCompatActivity() {
                 }.awaitAll()
             }
             val sec = (System.currentTimeMillis() - t0) / 1000.0
-            tvSplitLog?.text = "SELESAI! ${done.get()} foto dalam ${String.format("%.1f", sec)} dtk (Blur dipisah: ${blurCnt.get()})."
+            tvSplitLog?.text = "SELESAI! ${done.get()} foto dalam ${String.format("%.1f", sec)} dtk ($modeLabel, Blur: ${blurCnt.get()})."
             toast("Proses batch selesai!")
         }
     }
@@ -989,7 +1113,7 @@ class MainActivity : AppCompatActivity() {
                             if (spLastDist > 10f) {
                                 igSplitZoom = (igSplitZoom * (dist / spLastDist)).coerceIn(1f, 3f)
                                 slIgSplitZoomRef?.value = (igSplitZoom * 100f).roundToInt()
-                                renderIgSplitPreview()
+                                renderIgSplitPreview(fastDraft = true)
                             }
                             spLastDist = dist
                         } else if (spDragging) {
@@ -999,13 +1123,14 @@ class MainActivity : AppCompatActivity() {
                                 igSplitPanX = (igSplitPanX + dx * sens).coerceIn(-1f, 1f)
                                 igSplitPanY = (igSplitPanY + dy * sens).coerceIn(-1f, 1f)
                                 spLastX = ev.x; spLastY = ev.y
-                                renderIgSplitPreview()
+                                renderIgSplitPreview(fastDraft = true)
                             }
                         }
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         v.parent?.requestDisallowInterceptTouchEvent(false)
                         spDragging = false; spLastDist = 0f
+                        renderIgSplitPreview(fastDraft = false)
                     }
                 }
                 true
@@ -1016,7 +1141,7 @@ class MainActivity : AppCompatActivity() {
         slIgSplitZoomRef = LightroomSliderView(this).apply {
             label = "Zoom / Crop Foto"; minVal = 100; maxVal = 300; defaultVal = 100; value = (igSplitZoom * 100f).roundToInt()
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) }
-            onValueChanged = { igSplitZoom = it / 100f; renderIgSplitPreview() }
+            onValueChanged = { igSplitZoom = it / 100f; renderIgSplitPreview(fastDraft = true) }
             onValueCommitted = { igSplitZoom = it / 100f; renderIgSplitPreview() }
         }
         spCropRow.addView(slIgSplitZoomRef)
@@ -1140,6 +1265,31 @@ class MainActivity : AppCompatActivity() {
         spBanCard.addView(banPosRow)
         wrapSplit.addView(spBanCard)
 
+        val igQNames = arrayOf("Standar (90%)", "HD (96%)", "Tertinggi 100% Ultra HD")
+        wrapSplit.addView(TextView(this).apply { text = "Kualitas Simpan Grid"; setTextColor(gold); textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(2), 0, dp(4)) })
+        val spQRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(6)) }
+        val spQBtns = Array<TextView?>(3) { null }
+        val colQBtns = Array<TextView?>(3) { null }
+        fun styleIgQualityBtns() {
+            for (i in 0..2) {
+                val a = (i == igExportQualityIdx)
+                for (arr in arrayOf(spQBtns, colQBtns)) {
+                    arr[i]?.setTextColor(if (a) Color.parseColor("#101014") else textPri)
+                    arr[i]?.background = roundBg(if (a) gold else Color.parseColor("#1B1C26"), 8f, if (a) gold else Color.parseColor("#353746"), 1)
+                }
+            }
+        }
+        for (i in 0..2) {
+            val idx = i
+            val b = TextView(this).apply {
+                text = igQNames[i]; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                setPadding(dp(4), dp(7), dp(4), dp(7))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (i < 2) rightMargin = dp(4) }
+                setOnClickListener { igExportQualityIdx = idx; styleIgQualityBtns() }
+            }
+            spQBtns[i] = b; spQRow.addView(b)
+        }
+        wrapSplit.addView(spQRow)
         wrapSplit.addView(makeBtn("SIMPAN SEMUA POTONGAN KE GALERI", true) { saveIgSplitTiles() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(2) })
         col.addView(wrapSplit)
 
@@ -1228,7 +1378,7 @@ class MainActivity : AppCompatActivity() {
                             if (colLastDist > 10f) {
                                 igSlotZoom[sIdx] = (igSlotZoom[sIdx] * (dist / colLastDist)).coerceIn(1f, 3f)
                                 slIgSlotZoomRef?.value = (igSlotZoom[sIdx] * 100f).roundToInt()
-                                renderIgCollagePreview()
+                                renderIgCollagePreview(fastDraft = true)
                             }
                             colLastDist = dist
                         } else if (colDragging) {
@@ -1238,13 +1388,14 @@ class MainActivity : AppCompatActivity() {
                                 igSlotPanX[sIdx] = (igSlotPanX[sIdx] + dx * sens).coerceIn(-1f, 1f)
                                 igSlotPanY[sIdx] = (igSlotPanY[sIdx] + dy * sens).coerceIn(-1f, 1f)
                                 colLastX = ev.x; colLastY = ev.y
-                                renderIgCollagePreview()
+                                renderIgCollagePreview(fastDraft = true)
                             }
                         }
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         v.parent?.requestDisallowInterceptTouchEvent(false)
                         colDragging = false; colLastDist = 0f
+                        renderIgCollagePreview(fastDraft = false)
                     }
                 }
                 true
@@ -1264,7 +1415,7 @@ class MainActivity : AppCompatActivity() {
             onValueChanged = {
                 val sIdx = igCollageActiveSlot.coerceIn(0, 9)
                 igSlotZoom[sIdx] = it / 100f
-                renderIgCollagePreview()
+                renderIgCollagePreview(fastDraft = true)
             }
             onValueCommitted = {
                 val sIdx = igCollageActiveSlot.coerceIn(0, 9)
@@ -1455,7 +1606,21 @@ class MainActivity : AppCompatActivity() {
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)))
         wrapCollage.addView(colBanRow)
 
-        wrapCollage.addView(makeBtn("SIMPAN KOLASE HD KE GALERI", true) { saveIgCollageHd() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(4) })
+        wrapCollage.addView(TextView(this).apply { text = "Kualitas Simpan Kolase"; setTextColor(gold); textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(4), 0, dp(4)) })
+        val colQRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(6)) }
+        for (i in 0..2) {
+            val idx = i
+            val b = TextView(this).apply {
+                text = igQNames[i]; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                setPadding(dp(4), dp(7), dp(4), dp(7))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (i < 2) rightMargin = dp(4) }
+                setOnClickListener { igExportQualityIdx = idx; styleIgQualityBtns() }
+            }
+            colQBtns[i] = b; colQRow.addView(b)
+        }
+        styleIgQualityBtns()
+        wrapCollage.addView(colQRow)
+        wrapCollage.addView(makeBtn("SIMPAN KOLASE HD KE GALERI", true) { saveIgCollageHd() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(2) })
         col.addView(wrapCollage)
 
         // ---------- MODE 2: URUTAN FEED IG ----------
@@ -1503,30 +1668,50 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun renderIgSplitPreview() {
+    private fun loadIgCachedBitmap(uri: Uri): Bitmap? {
+        val key = uri.toString()
+        val cached = igEditBmpCache.get(key)
+        if (cached != null && !cached.isRecycled) return cached
+        val dec = decodeScaled(uri, 820) ?: return null
+        igEditBmpCache.put(key, dec)
+        return dec
+    }
+
+    private fun renderIgSplitPreview(fastDraft: Boolean = false) {
         val iv = ivIgSplitPreview ?: return
         val uri = gridUris.firstOrNull()
         if (uri == null) { iv.setImageBitmap(null); return }
         val opt = currentSplitOptions()
+        val myGen = igSplitRenderGen.incrementAndGet()
         igSplitRenderJob?.cancel()
         igSplitRenderJob = uiScope.launch {
-            val bmp = withContext(Dispatchers.IO) {
-                val src = decodeScaled(uri, 1080) ?: return@withContext null
-                val prev = CollageEngine.renderGridCutPreview(src, opt)
-                src.recycle()
+            if (fastDraft) delay(20)
+            if (igSplitRenderGen.get() != myGen) return@launch
+            val bmp = withContext(Dispatchers.Default) {
+                val base = loadIgCachedBitmap(uri) ?: return@withContext null
+                val srcWork = if (fastDraft && max(base.width, base.height) > 480) {
+                    val s = 480f / max(base.width, base.height)
+                    Bitmap.createScaledBitmap(base, max(1, (base.width * s).roundToInt()), max(1, (base.height * s).roundToInt()), true)
+                } else base
+                val prev = CollageEngine.renderGridCutPreview(srcWork, opt)
+                if (srcWork != base) srcWork.recycle()
                 prev
             }
-            if (bmp != null) iv.setImageBitmap(bmp)
+            if (igSplitRenderGen.get() == myGen && bmp != null) iv.setImageBitmap(bmp)
+            else bmp?.recycle()
         }
     }
 
     private fun saveIgSplitTiles() {
         val uri = gridUris.firstOrNull() ?: run { toast("Tambahkan minimal 1 foto dulu."); return }
         val opt = currentSplitOptions()
-        toast("Memotong grid ${opt.cols}×${opt.rows} (${opt.cols * opt.rows} frame)...")
+        val maxDecode = when (igExportQualityIdx) { 0 -> 1800; 1 -> 2800; else -> 4096 }
+        val jpgQ = when (igExportQualityIdx) { 0 -> 90; 1 -> 96; else -> 100 }
+        val qLabel = when (igExportQualityIdx) { 0 -> "Standar 90%"; 1 -> "HD 96%"; else -> "Tertinggi 100% Ultra HD" }
+        toast("Memotong grid ${opt.cols}×${opt.rows} ($qLabel)...")
         uiScope.launch {
             val saved = withContext(Dispatchers.IO) {
-                val src = decodeScaled(uri, 3200) ?: return@withContext 0
+                val src = decodeScaled(uri, maxDecode) ?: return@withContext 0
                 val tiles = CollageEngine.splitGridTiles(src, opt)
                 src.recycle()
                 val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -1542,7 +1727,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         val outU = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
                         if (outU != null) {
-                            contentResolver.openOutputStream(outU)?.use { t.compress(Bitmap.CompressFormat.JPEG, 96, it) }
+                            contentResolver.openOutputStream(outU)?.use { t.compress(Bitmap.CompressFormat.JPEG, jpgQ, it) }
                             cnt++
                         }
                     } catch (_: Exception) {}
@@ -1550,7 +1735,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 cnt
             }
-            toast("$saved potongan grid tersimpan di Pictures/AS_Media/Grid!")
+            toast("$saved potongan grid ($qLabel) tersimpan di Pictures/AS_Media/Grid!")
         }
     }
 
@@ -1606,54 +1791,63 @@ class MainActivity : AppCompatActivity() {
         activeSlotIdx = if (showActiveSlot) igCollageActiveSlot else -1
     )
 
-    private fun renderIgCollagePreview() {
+    private fun refreshIgCollageStrip() {
+        val strip = igCollageStripRow ?: return
+        strip.removeAllViews()
+        for (i in gridUris.indices) {
+            val idx = i
+            val u = gridUris[i]
+            val thumbIv = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(if (idx == igSwapSlot) gold else Color.parseColor("#2A2C36"))
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(5) }
+                setOnClickListener {
+                    if (igSwapSlot == -1) {
+                        igSwapSlot = idx
+                    } else if (igSwapSlot == idx) {
+                        igSwapSlot = -1
+                    } else {
+                        val tmp = gridUris[igSwapSlot]; gridUris[igSwapSlot] = gridUris[idx]; gridUris[idx] = tmp
+                        igSwapSlot = -1
+                    }
+                    refreshIgCollageStrip()
+                    renderIgCollagePreview()
+                }
+            }
+            val cached = edThumbCache.get(u.toString())
+            if (cached != null && !cached.isRecycled) thumbIv.setImageBitmap(cached) else {
+                uiScope.launch {
+                    val t = withContext(Dispatchers.IO) { decodeScaled(u, 180) }
+                    if (t != null) { edThumbCache.put(u.toString(), t); thumbIv.setImageBitmap(t) }
+                }
+            }
+            strip.addView(thumbIv)
+        }
+    }
+
+    private fun renderIgCollagePreview(fastDraft: Boolean = false) {
         val iv = ivIgCollagePreview ?: return
         val templates = CollageEngine.templatesForCount(igCollageCount)
         val tpl = templates[igCollageTplIdx.coerceIn(0, templates.lastIndex)]
-        val (outW, outH) = igCollageDimensions(860)
+        val baseLong = if (fastDraft) 460 else 860
+        val (outW, outH) = igCollageDimensions(baseLong)
         val uris = gridUris.take(igCollageCount)
         tvIgCollageHint?.text = "Kolase ${igCollageCount} Foto (${tpl.name}) • ${uris.size}/${igCollageCount} foto terisi"
 
-        // Refresh interactive photo swap strip using cached thumbs
-        val strip = igCollageStripRow
-        if (strip != null) {
-            strip.removeAllViews()
-            for (i in gridUris.indices) {
-                val idx = i
-                val u = gridUris[i]
-                val thumbIv = ImageView(this).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    setBackgroundColor(if (idx == igSwapSlot) gold else Color.parseColor("#2A2C36"))
-                    setPadding(dp(2), dp(2), dp(2), dp(2))
-                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(5) }
-                    setOnClickListener {
-                        if (igSwapSlot == -1) {
-                            igSwapSlot = idx
-                        } else if (igSwapSlot == idx) {
-                            igSwapSlot = -1
-                        } else {
-                            val tmp = gridUris[igSwapSlot]; gridUris[igSwapSlot] = gridUris[idx]; gridUris[idx] = tmp
-                            igSwapSlot = -1
-                        }
-                        renderIgCollagePreview()
-                    }
-                }
-                val cached = edThumbCache.get(u.toString())
-                if (cached != null && !cached.isRecycled) thumbIv.setImageBitmap(cached) else thumbIv.setImageURI(u)
-                strip.addView(thumbIv)
-            }
-        }
-
-        val opt = currentCollageStyleOptions(1f)
+        val scaleFactor = if (fastDraft) 0.55f else 1f
+        val opt = currentCollageStyleOptions(scaleFactor, showActiveSlot = true)
+        val myGen = igCollageRenderGen.incrementAndGet()
         igCollageRenderJob?.cancel()
         igCollageRenderJob = uiScope.launch {
-            val bmp = withContext(Dispatchers.IO) {
-                val bmps = uris.mapNotNull { decodeScaled(it, 560) }
-                val res = CollageEngine.renderCollage(bmps, tpl, outW, outH, opt)
-                bmps.forEach { it.recycle() }
-                res
+            if (fastDraft) delay(22)
+            if (igCollageRenderGen.get() != myGen) return@launch
+            val bmp = withContext(Dispatchers.Default) {
+                val bmps = uris.mapNotNull { loadIgCachedBitmap(it) }
+                CollageEngine.renderCollage(bmps, tpl, outW, outH, opt)
             }
-            iv.setImageBitmap(bmp)
+            if (igCollageRenderGen.get() == myGen) iv.setImageBitmap(bmp)
+            else bmp.recycle()
         }
     }
 
@@ -1661,14 +1855,18 @@ class MainActivity : AppCompatActivity() {
         if (gridUris.isEmpty()) { toast("Tambahkan foto dulu untuk membuat kolase."); return }
         val templates = CollageEngine.templatesForCount(igCollageCount)
         val tpl = templates[igCollageTplIdx.coerceIn(0, templates.lastIndex)]
-        val (outW, outH) = igCollageDimensions(2160)
+        val baseLong = when (igExportQualityIdx) { 0 -> 1440; 1 -> 2160; else -> 3840 }
+        val jpgQ = when (igExportQualityIdx) { 0 -> 90; 1 -> 96; else -> 100 }
+        val srcMax = when (igExportQualityIdx) { 0 -> 1080; 1 -> 1600; else -> 2400 }
+        val qLabel = when (igExportQualityIdx) { 0 -> "Standar 90%"; 1 -> "HD 96%"; else -> "Tertinggi 100% Ultra HD" }
+        val (outW, outH) = igCollageDimensions(baseLong)
         val uris = gridUris.take(igCollageCount)
-        val opt = currentCollageStyleOptions(2f, showActiveSlot = false)
-        toast("Menyimpan Kolase HD (${tpl.name})...")
+        val opt = currentCollageStyleOptions(baseLong / 860f, showActiveSlot = false)
+        toast("Menyimpan Kolase (${tpl.name} • $qLabel)...")
         uiScope.launch {
             val ok = withContext(Dispatchers.IO) {
                 try {
-                    val bmps = uris.mapNotNull { decodeScaled(it, 1400) }
+                    val bmps = uris.mapNotNull { decodeScaled(it, srcMax) }
                     val res = CollageEngine.renderCollage(bmps, tpl, outW, outH, opt)
                     bmps.forEach { it.recycle() }
                     val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -1681,17 +1879,18 @@ class MainActivity : AppCompatActivity() {
                     }
                     val outU = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
                     if (outU != null) {
-                        contentResolver.openOutputStream(outU)?.use { res.compress(Bitmap.CompressFormat.JPEG, 96, it) }
+                        contentResolver.openOutputStream(outU)?.use { res.compress(Bitmap.CompressFormat.JPEG, jpgQ, it) }
                     }
                     res.recycle()
                     outU != null
                 } catch (_: Exception) { false }
             }
-            toast(if (ok) "Kolase HD tersimpan di Pictures/AS_Media!" else "Gagal menyimpan kolase.")
+            toast(if (ok) "Kolase ($qLabel) tersimpan di Pictures/AS_Media!" else "Gagal menyimpan kolase.")
         }
     }
 
     private fun refreshIgGrid() {
+        refreshIgCollageStrip()
         if (igStudioMode == 0) renderIgSplitPreview()
         else if (igStudioMode == 1) renderIgCollagePreview()
 
@@ -3745,7 +3944,7 @@ class MainActivity : AppCompatActivity() {
         edUri = uri
         uiScope.launch {
             val pair = withContext(Dispatchers.IO) {
-                val full = decodeScaled(uri, 2560) ?: return@withContext null
+                val full = decodeScaled(uri, 4096) ?: return@withContext null
                 val maxSide = max(full.width, full.height)
                 val drag = if (maxSide > 480) {
                     val scale = 480f / maxSide
@@ -4667,6 +4866,11 @@ class MainActivity : AppCompatActivity() {
     private fun buildSettingsPage(): View {
         val sv = ScrollView(this).apply { setBackgroundColor(bgDark) }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(16)) }
+
+        val bookCard = makeCard()
+        bookCard.addView(sectionTitle("JADWAL & BOOKING PEMOTRETAN"))
+        bookCard.addView(makeBtn("📅  BUKA KALENDER JADWAL & BOOKING", false) { switchTab(1) })
+        col.addView(bookCard)
 
         val perfCard = makeCard()
         perfCard.addView(sectionTitle("PERFORMA OTOMATIS (AUTO-SCALE SPEK HP)"))
