@@ -440,6 +440,9 @@ class MainActivity : AppCompatActivity() {
 
         val openTab = intent?.getIntExtra("open_tab", 0) ?: 0
         switchTab(openTab)
+        if (LicenseManager.shouldBlockApp(this)) {
+            showLicenseGateDialog()
+        }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (edInDetailMode && edCleanMode) {
@@ -4867,6 +4870,48 @@ class MainActivity : AppCompatActivity() {
         val sv = ScrollView(this).apply { setBackgroundColor(bgDark) }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(16)) }
 
+        val licCard = makeCard()
+        licCard.addView(sectionTitle("LISENSI & AKTIVASI PRO (DEVICE LOCK)"))
+        val devIdStr = LicenseManager.getDeviceId(this)
+        val tvLicStatus = makeInfoLine("Status: ${LicenseManager.getStatusSummary(this)}").apply {
+            setTextColor(if (LicenseManager.isActivatedOffline(this@MainActivity)) emerald else gold)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val tvLicDev = makeInfoLine("Device ID: $devIdStr")
+        licCard.addView(tvLicStatus)
+        licCard.addView(tvLicDev)
+
+        val etLicServer = makeInput("URL Server Cloudflare Worker", InputType.TYPE_TEXT_VARIATION_URI).apply {
+            setText(LicenseManager.getServerUrl(this@MainActivity))
+        }
+        val etLicKey = makeInput("Kode Lisensi (ASM-XXXX-XXXX-XXXX)", InputType.TYPE_CLASS_TEXT).apply {
+            setText(LicenseManager.getSavedKey(this@MainActivity))
+        }
+        licCard.addView(fieldLabel("URL Server Verifikasi Lisensi"))
+        licCard.addView(etLicServer)
+        licCard.addView(fieldLabel("Kode Lisensi Pembeli"))
+        licCard.addView(etLicKey)
+
+        val licBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6), 0, 0) }
+        licBtnRow.addView(makeBtn("AKTIVASI PRO", true) {
+            LicenseManager.setCustomServerUrl(this, etLicServer.text.toString())
+            val keyIn = etLicKey.text.toString().trim()
+            toast("Memverifikasi kode lisensi ke server...")
+            uiScope.launch {
+                val res = withContext(Dispatchers.IO) { LicenseManager.activateOnline(this@MainActivity, keyIn) }
+                tvLicStatus.text = "Status: ${LicenseManager.getStatusSummary(this@MainActivity)}"
+                tvLicStatus.setTextColor(if (LicenseManager.isActivatedOffline(this@MainActivity)) emerald else gold)
+                toast(res.message)
+            }
+        }, LinearLayout.LayoutParams(0, dp(40), 1.4f).apply { rightMargin = dp(5) })
+        licBtnRow.addView(makeSmallBtn("SALIN DEVICE ID") {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cb.setPrimaryClip(android.content.ClipData.newPlainText("AS_Media Device ID", devIdStr))
+            toast("Device ID disalin: $devIdStr")
+        }, LinearLayout.LayoutParams(0, dp(40), 1f))
+        licCard.addView(licBtnRow)
+        col.addView(licCard)
+
         val bookCard = makeCard()
         bookCard.addView(sectionTitle("JADWAL & BOOKING PEMOTRETAN"))
         bookCard.addView(makeBtn("📅  BUKA KALENDER JADWAL & BOOKING", false) { switchTab(1) })
@@ -5059,4 +5104,34 @@ class MainActivity : AppCompatActivity() {
         else -> v.toString()
     }
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    private fun showLicenseGateDialog() {
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(8))
+        }
+        val devId = LicenseManager.getDeviceId(this)
+        wrap.addView(makeInfoLine("Masa trial AS_Media telah berakhir. Masukkan Kode Lisensi Pro untuk membuka aplikasi secara permanen di perangkat ini."))
+        wrap.addView(makeInfoLine("Device ID: $devId"))
+        val etKey = makeInput("ASM-XXXX-XXXX-XXXX", InputType.TYPE_CLASS_TEXT)
+        wrap.addView(etKey)
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Aktivasi AS_Media Pro")
+            .setView(wrap)
+            .setCancelable(false)
+            .setPositiveButton("AKTIVASI", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val k = etKey.text.toString().trim()
+                uiScope.launch {
+                    val res = withContext(Dispatchers.IO) { LicenseManager.activateOnline(this@MainActivity, k) }
+                    toast(res.message)
+                    if (res.ok) dlg.dismiss()
+                }
+            }
+        }
+        dlg.show()
+    }
+
 }
