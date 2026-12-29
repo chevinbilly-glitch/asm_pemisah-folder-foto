@@ -318,7 +318,7 @@ object PhotoEngine {
         else cur
     }
 
-    fun applyEdits(source: Bitmap, p: EditParams): Bitmap {
+    fun applyEdits(source: Bitmap, p: EditParams, isCancelled: () -> Boolean = { false }): Bitmap {
         val base = applyGeometryAndCrop(source, p)
 
         val w = base.width; val h = base.height
@@ -392,8 +392,8 @@ object PhotoEngine {
             val yEnd = min(h, yStart + rowsPerChunk)
             pool.execute {
                 val rng = Random(42 + cIdx * 997)
-                val hsv = FloatArray(3)
                 for (y in yStart until yEnd) {
+                    if ((y and 15) == 0 && isCancelled()) break
                     val dy = (y - cy) / maxD
                     val rowOff = y * w
                     for (x in 0 until w) {
@@ -442,25 +442,49 @@ object PhotoEngine {
                         }
 
                         if (hasHsl && !p.bwMode) {
-                            Color.RGBToHSV(clamp255(r), clamp255(g), clamp255(b), hsv)
+                            val rn = r.coerceIn(0f, 255f) / 255f
+                            val gn = g.coerceIn(0f, 255f) / 255f
+                            val bn = b.coerceIn(0f, 255f) / 255f
+                            val cMax = max(rn, max(gn, bn))
+                            val cMin = min(rn, min(gn, bn))
+                            val delta = cMax - cMin
+                            var hDeg = if (delta < 0.0001f) 0f else when (cMax) {
+                                rn -> 60f * (((gn - bn) / delta) % 6f)
+                                gn -> 60f * (((bn - rn) / delta) + 2f)
+                                else -> 60f * (((rn - gn) / delta) + 4f)
+                            }
+                            if (hDeg < 0f) hDeg += 360f
+                            var sVal = if (cMax < 0.0001f) 0f else delta / cMax
+                            var vVal = cMax
                             var dH = 0f; var dS = 0f; var dL = 0f
                             for (ci in 0..7) {
-                                var dist = abs(hsv[0] - PresetCatalog.HSL_CENTERS[ci])
+                                var dist = abs(hDeg - PresetCatalog.HSL_CENTERS[ci])
                                 if (dist > 180f) dist = 360f - dist
                                 if (dist < 42f) {
-                                    val wt = (1f - dist / 42f)
+                                    val wt = 1f - dist / 42f
                                     dH += p.hslHue[ci] * 0.35f * wt
                                     dS += (p.hslSat[ci] / 100f) * wt
                                     dL += (p.hslLum[ci] / 100f) * 0.32f * wt
                                 }
                             }
-                            hsv[0] = (hsv[0] + dH + 360f) % 360f
-                            hsv[1] = (hsv[1] * (1f + dS)).coerceIn(0f, 1f)
-                            hsv[2] = (hsv[2] + dL).coerceIn(0f, 1f)
-                            val col = Color.HSVToColor(hsv)
-                            r = ((col shr 16) and 0xFF).toFloat()
-                            g = ((col shr 8) and 0xFF).toFloat()
-                            b = (col and 0xFF).toFloat()
+                            hDeg = (hDeg + dH + 360f) % 360f
+                            sVal = (sVal * (1f + dS)).coerceIn(0f, 1f)
+                            vVal = (vVal + dL).coerceIn(0f, 1f)
+                            val cC = vVal * sVal
+                            val xC = cC * (1f - abs((hDeg / 60f) % 2f - 1f))
+                            val mC = vVal - cC
+                            val sec = (hDeg / 60f).toInt() % 6
+                            val (rr, gg, bb) = when (sec) {
+                                0 -> Triple(cC, xC, 0f)
+                                1 -> Triple(xC, cC, 0f)
+                                2 -> Triple(0f, cC, xC)
+                                3 -> Triple(0f, xC, cC)
+                                4 -> Triple(xC, 0f, cC)
+                                else -> Triple(cC, 0f, xC)
+                            }
+                            r = (rr + mC) * 255f
+                            g = (gg + mC) * 255f
+                            b = (bb + mC) * 255f
                         }
 
                         if (hasCg) {

@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.RectF
 import android.graphics.LinearGradient
+import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.graphics.Typeface
@@ -499,7 +500,16 @@ class MaskPaintView(context: Context) : View(context) {
     private var curPath: Path? = null
     var brushSizePx: Float = 56f
     var eraseMode: Boolean = false
-    var overlayColor: Int = Color.argb(115, 239, 68, 68)
+    var showOverlay: Boolean = true
+    var invertMask: Boolean = false
+    // 0=Brush, 1=LinearGrad, 2=RadialGrad, 3=Subject, 4=Sky, 5=Background
+    var maskMode: Int = 0
+    var gradStartY: Float = 0.65f
+    var gradEndY: Float = 0.95f
+    var radCx: Float = 0.5f
+    var radCy: Float = 0.5f
+    var radR: Float = 0.32f
+    var overlayColor: Int = Color.argb(120, 239, 68, 68)
     var onStrokeDone: (() -> Unit)? = null
 
     private val pDraw = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -513,26 +523,99 @@ class MaskPaintView(context: Context) : View(context) {
         strokeJoin = Paint.Join.ROUND
         color = Color.argb(160, 20, 20, 26)
     }
+    private val pGuide = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        strokeWidth = 3f
+        style = Paint.Style.STROKE
+    }
+    private val pDotFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2589FF"); style = Paint.Style.FILL }
+    private val pGrad = Paint(Paint.ANTI_ALIAS_FLAG)
 
-    fun hasStrokes(): Boolean = strokes.isNotEmpty()
+    fun hasStrokes(): Boolean = strokes.isNotEmpty() || maskMode != 0
     fun undo() { if (strokes.isNotEmpty()) { strokes.removeAt(strokes.lastIndex); invalidate() } }
-    fun clearAll() { strokes.clear(); curPath = null; invalidate() }
+    fun clearAll() { strokes.clear(); curPath = null; maskMode = 0; invertMask = false; invalidate() }
+
+    fun setAutoMaskMode(mode: Int) {
+        maskMode = mode
+        strokes.clear(); curPath = null
+        when (mode) {
+            1 -> { gradStartY = 0.58f; gradEndY = 0.92f; invertMask = false }
+            2 -> { radCx = 0.5f; radCy = 0.5f; radR = 0.34f; invertMask = false }
+            3 -> { radCx = 0.5f; radCy = 0.48f; radR = 0.30f; invertMask = false }
+            4 -> { gradStartY = 0.38f; gradEndY = 0.02f; invertMask = false }
+            5 -> { radCx = 0.5f; radCy = 0.48f; radR = 0.30f; invertMask = true }
+        }
+        invalidate()
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        for (st in strokes) {
-            val pt = if (st.isErase) pErase else pDraw.apply { color = overlayColor }
-            pt.strokeWidth = st.widthPx
-            canvas.drawPath(st.path, pt)
-        }
-        curPath?.let { cp ->
-            val pt = if (eraseMode) pErase else pDraw.apply { color = overlayColor }
-            pt.strokeWidth = brushSizePx
-            canvas.drawPath(cp, pt)
+        val w = width.toFloat(); val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        if (showOverlay) {
+            when (maskMode) {
+                1, 4 -> {
+                    val y0 = gradStartY * h; val y1 = gradEndY * h
+                    pGrad.shader = LinearGradient(0f, y0, 0f, y1, Color.TRANSPARENT, overlayColor, Shader.TileMode.CLAMP)
+                    canvas.drawRect(0f, 0f, w, h, pGrad)
+                    pGrad.shader = null
+                    canvas.drawLine(0f, y0, w, y0, pGuide)
+                    canvas.drawLine(0f, (y0 + y1) * 0.5f, w, (y0 + y1) * 0.5f, pGuide)
+                    canvas.drawLine(0f, y1, w, y1, pGuide)
+                    canvas.drawCircle(w * 0.5f, (y0 + y1) * 0.5f, 14f, pDotFill)
+                    canvas.drawCircle(w * 0.5f, (y0 + y1) * 0.5f, 14f, pGuide)
+                }
+                2, 3, 5 -> {
+                    val cx = radCx * w; val cy = radCy * h; val r = (radR * min(w, h)).coerceAtLeast(30f)
+                    val cIn = if (invertMask) Color.TRANSPARENT else overlayColor
+                    val cOut = if (invertMask) overlayColor else Color.TRANSPARENT
+                    pGrad.shader = RadialGradient(cx, cy, r, cIn, cOut, Shader.TileMode.CLAMP)
+                    canvas.drawRect(0f, 0f, w, h, pGrad)
+                    pGrad.shader = null
+                    canvas.drawCircle(cx, cy, r, pGuide)
+                    canvas.drawCircle(cx, cy, 13f, pDotFill)
+                    canvas.drawCircle(cx, cy, 13f, pGuide)
+                }
+                else -> {
+                    for (st in strokes) {
+                        val pt = if (st.isErase) pErase else pDraw.apply { color = overlayColor }
+                        pt.strokeWidth = st.widthPx
+                        canvas.drawPath(st.path, pt)
+                    }
+                    curPath?.let { cp ->
+                        val pt = if (eraseMode) pErase else pDraw.apply { color = overlayColor }
+                        pt.strokeWidth = brushSizePx
+                        canvas.drawPath(cp, pt)
+                    }
+                }
+            }
         }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        parent?.requestDisallowInterceptTouchEvent(true)
+        val w = width.toFloat().coerceAtLeast(1f)
+        val h = height.toFloat().coerceAtLeast(1f)
+        if (maskMode == 1 || maskMode == 4) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { gradStartY = (event.y / h).coerceIn(0f, 1f); invalidate() }
+                MotionEvent.ACTION_MOVE -> { gradEndY = (event.y / h).coerceIn(0f, 1f); invalidate() }
+                MotionEvent.ACTION_UP -> { onStrokeDone?.invoke() }
+            }
+            return true
+        }
+        if (maskMode == 2 || maskMode == 3 || maskMode == 5) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                    radCx = (event.x / w).coerceIn(0.05f, 0.95f)
+                    radCy = (event.y / h).coerceIn(0.05f, 0.95f)
+                    invalidate()
+                }
+                MotionEvent.ACTION_UP -> { onStrokeDone?.invoke() }
+            }
+            return true
+        }
         when (event.action) {
             MotionEvent.ACTION_DOWN -> {
                 curPath = Path().apply { moveTo(event.x, event.y) }
@@ -555,31 +638,43 @@ class MaskPaintView(context: Context) : View(context) {
     fun renderMaskBitmap(targetW: Int, targetH: Int, blackWhiteForApi: Boolean = false): Bitmap {
         val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
-        if (blackWhiteForApi) c.drawColor(Color.BLACK)
-        val sx = targetW.toFloat() / width.coerceAtLeast(1)
-        val sy = targetH.toFloat() / height.coerceAtLeast(1)
-        val avgS = (sx + sy) * 0.5f
-        val pOn = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
-            color = Color.WHITE
+        if (blackWhiteForApi) c.drawColor(Color.BLACK) else c.drawColor(Color.TRANSPARENT)
+        val fg = if (blackWhiteForApi) Color.WHITE else Color.argb(255, 255, 255, 255)
+        val bg = if (blackWhiteForApi) Color.BLACK else Color.TRANSPARENT
+
+        when (maskMode) {
+            1, 4 -> {
+                val y0 = gradStartY * targetH; val y1 = gradEndY * targetH
+                val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                p.shader = LinearGradient(0f, y0, 0f, y1, if (invertMask) fg else bg, if (invertMask) bg else fg, Shader.TileMode.CLAMP)
+                c.drawRect(0f, 0f, targetW.toFloat(), targetH.toFloat(), p)
+            }
+            2, 3, 5 -> {
+                val cx = radCx * targetW; val cy = radCy * targetH
+                val r = (radR * min(targetW, targetH)).coerceAtLeast(24f)
+                val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                p.shader = RadialGradient(cx, cy, r, if (invertMask) bg else fg, if (invertMask) fg else bg, Shader.TileMode.CLAMP)
+                c.drawRect(0f, 0f, targetW.toFloat(), targetH.toFloat(), p)
+            }
+            else -> {
+                val sx = targetW.toFloat() / width.coerceAtLeast(1)
+                val sy = targetH.toFloat() / height.coerceAtLeast(1)
+                c.scale(sx, sy)
+                val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeCap = Paint.Cap.ROUND
+                    strokeJoin = Paint.Join.ROUND
+                }
+                for (st in strokes) {
+                    p.color = if (st.isErase) bg else fg
+                    p.strokeWidth = st.widthPx
+                    c.drawPath(st.path, p)
+                }
+            }
         }
-        val pOff = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
-            color = if (blackWhiteForApi) Color.BLACK else Color.TRANSPARENT
-            if (!blackWhiteForApi) xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
-        }
-        c.save()
-        c.scale(sx, sy)
-        for (st in strokes) {
-            val pt = if (st.isErase) pOff else pOn
-            pt.strokeWidth = st.widthPx * (avgS / avgS.coerceAtLeast(0.01f))
-            c.drawPath(st.path, pt)
-        }
-        c.restore()
         return bmp
     }
 }
-
 
 class LightroomSliderView(context: Context) : View(context) {
     var label: String = ""

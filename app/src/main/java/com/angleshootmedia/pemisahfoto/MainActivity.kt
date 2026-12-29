@@ -173,6 +173,15 @@ class MainActivity : AppCompatActivity() {
     private var cgShdWheel: ColorWheelView? = null
     private var cgHiWheel: ColorWheelView? = null
     private var edRenderJob: Job? = null
+    private val edRenderGen = AtomicInteger(0)
+    private var edCopiedSettings: EditParams? = null
+    private var edPresetNamesRef: MutableList<String>? = null
+    private var edPresetAdapterRef: ArrayAdapter<String>? = null
+    private var edPresetSpinnerRef: Spinner? = null
+    private var edMaskDock: LinearLayout? = null
+    private var edRemoveModeIdx = 0 // 0=Hapus, 1=Healing, 2=Kloning
+    private var edRemoveAiGen = false
+    private var edRemoveDetectObj = false
     private val edSliders = mutableMapOf<String, LightroomSliderView>()
     private val edHistory = mutableListOf<Pair<String, EditParams>>()
     private var edHistoryIdx = -1
@@ -273,6 +282,7 @@ class MainActivity : AppCompatActivity() {
         edDeletedSet.clear(); edDeletedSet.addAll(loadedEd.deleted)
         edBlurScores.clear(); edBlurScores.putAll(loadedEd.blurScores)
         edPhotoParams.clear(); edPhotoParams.putAll(loadedEd.paramsMap)
+        loadCustomPresetsFromPrefs()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -980,8 +990,18 @@ class MainActivity : AppCompatActivity() {
         detTop.addView(bUndo)
         detTop.addView(bSplitBA)
         detTop.addView(bInfo)
+        val bMore = TextView(this).apply {
+            text = "⋮"
+            setTextColor(textPri)
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(6), dp(4))
+            setOnClickListener { showEditorMoreMenu() }
+        }
         detTop.addView(bDel)
         detTop.addView(bSave)
+        detTop.addView(bMore)
         edTopBarRef = detTop
 
         // Full-bleed preview stage with transparent floating top bar!
@@ -1039,7 +1059,54 @@ class MainActivity : AppCompatActivity() {
         }
         previewBox.addView(ivEdPreview)
         previewBox.addView(edSideWrap)
+        // Floating right-side Lightroom Masking Dock (blue +, overlay eye, invert, delete)
+        edMaskDock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+            background = roundBg(Color.argb(215, 22, 22, 28), 16f, Color.parseColor("#383A46"), 1)
+            setPadding(dp(7), dp(10), dp(7), dp(10))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.END or Gravity.BOTTOM
+                setMargins(0, 0, dp(10), dp(16))
+            }
+        }
+        val bMaskAdd = TextView(this).apply {
+            text = "+"; setTextColor(Color.WHITE); textSize = 22f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#1A73E8"), 22f, Color.parseColor("#1A73E8"), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply { bottomMargin = dp(10) }
+            setOnClickListener { showCreateMaskSheet() }
+        }
+        val bMaskEye = TextView(this).apply {
+            text = "👁"; setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#2A2A34"), 10f, Color.parseColor("#484A56"), 1)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(36)).apply { bottomMargin = dp(8) }
+            setOnClickListener {
+                val mv = edMaskView ?: return@setOnClickListener
+                mv.showOverlay = !mv.showOverlay; mv.invalidate()
+                toast(if (mv.showOverlay) "Overlay merah Mask aktif" else "Overlay merah Mask disembunyikan")
+            }
+        }
+        val bMaskInv = TextView(this).apply {
+            text = "⇄"; setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#2A2A34"), 10f, Color.parseColor("#484A56"), 1)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(36)).apply { bottomMargin = dp(8) }
+            setOnClickListener {
+                val mv = edMaskView ?: return@setOnClickListener
+                mv.invertMask = !mv.invertMask; mv.invalidate()
+                toast(if (mv.invertMask) "Mask dibalik (Invert)" else "Mask normal")
+            }
+        }
+        val bMaskDel = TextView(this).apply {
+            text = "🗑"; setTextColor(danger); textSize = 16f; gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#2A2A34"), 10f, Color.parseColor("#484A56"), 1)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(36))
+            setOnClickListener { edMaskView?.clearAll(); toast("Mask dihapus") }
+        }
+        edMaskDock!!.addView(bMaskAdd); edMaskDock!!.addView(bMaskEye); edMaskDock!!.addView(bMaskInv); edMaskDock!!.addView(bMaskDel)
+
         previewBox.addView(edMaskView)
+        previewBox.addView(edMaskDock)
         previewBox.addView(tvHoldBadge)
         previewBox.addView(detTop)
         detRoot.addView(previewBox)
@@ -1125,10 +1192,13 @@ class MainActivity : AppCompatActivity() {
         }
         val presetNamesAll = mutableListOf<String>().apply {
             addAll(PresetCatalog.NAMES)
-            edCustomPresets.forEach { add("* ${it.first}") }
+            edCustomPresets.forEach { add("[Custom] ${it.first}") }
         }
         val presetAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, presetNamesAll)
         val spPreset = Spinner(this).apply { adapter = presetAdapter }
+        edPresetNamesRef = presetNamesAll
+        edPresetAdapterRef = presetAdapter
+        edPresetSpinnerRef = spPreset
         val prBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         prBtnRow.addView(makeBtn("TERAPKAN", true) {
             val idx = spPreset.selectedItemPosition
@@ -1155,11 +1225,8 @@ class MainActivity : AppCompatActivity() {
                 .setView(etPName)
                 .setPositiveButton("SIMPAN") { _, _ ->
                     val nm = etPName.text.toString().trim().ifEmpty { "Preset ${edCustomPresets.size + 1}" }
-                    edCustomPresets.add(nm to edParams.deepCopy())
-                    presetNamesAll.add("* $nm")
-                    presetAdapter.notifyDataSetChanged()
-                    spPreset.setSelection(presetNamesAll.lastIndex)
-                    toast("Preset '$nm' tersimpan!")
+                    addCustomPreset(nm, edParams.deepCopy())
+                    toast("Preset [Custom] '$nm' tersimpan!")
                 }
                 .setNegativeButton("BATAL", null).show()
         }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
@@ -1170,10 +1237,11 @@ class MainActivity : AppCompatActivity() {
                 if (ci in edCustomPresets.indices) {
                     val nm = edCustomPresets[ci].first
                     edCustomPresets.removeAt(ci)
+                    saveCustomPresetsToPrefs()
                     presetNamesAll.removeAt(idx)
                     presetAdapter.notifyDataSetChanged()
                     spPreset.setSelection(0)
-                    toast("Preset kustom '$nm' dihapus.")
+                    toast("Preset [Custom] '$nm' dihapus.")
                 }
             } else {
                 edParams.reset()
@@ -1456,45 +1524,162 @@ class MainActivity : AppCompatActivity() {
         p6Detail.addView(makeEdSlider("Noise Warna", "nrC", 0, 100) { edParams.nrColor = it; markCurrentEdited() })
         edPanels[6] = p6Detail; drawerInner.addView(p6Detail)
 
-        // Panel 7: Masking Selektif (Kuas Jari)
+        // Panel 7: Masking (Lightroom exact: Cahaya | Warna | Kuas + ✕ Masking ✓)
         val p7Mask = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        p7Mask.addView(sectionTitle("MASKING SELEKTIF (SAPU JARI DI FOTO)"))
-        val slBrushM = LightroomSliderView(this).apply {
-            label = "Ukuran Kuas"; minVal = 18; maxVal = 140; defaultVal = 56; value = 56
-            onValueChanged = { v -> edBrushSize = v.toFloat(); edMaskView?.brushSizePx = edBrushSize }
+        val maskSubRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(4)) }
+        val mLightWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val mColorWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val mBrushWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val maskSubBtns = Array<TextView?>(3) { null }
+        fun setMaskSub(idx: Int) {
+            mLightWrap.visibility = if (idx == 0) View.VISIBLE else View.GONE
+            mColorWrap.visibility = if (idx == 1) View.VISIBLE else View.GONE
+            mBrushWrap.visibility = if (idx == 2) View.VISIBLE else View.GONE
+            for (i in 0..2) {
+                maskSubBtns[i]?.setTextColor(if (i == idx) Color.WHITE else textMuted)
+                maskSubBtns[i]?.background = if (i == idx) roundBg(Color.parseColor("#2A2A34"), 8f, Color.parseColor("#484A56"), 1) else null
+            }
         }
-        p7Mask.addView(slBrushM)
-        val mBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(2), 0, dp(4)) }
-        mBtnRow.addView(makeSmallBtn("KUAS") { edMaskView?.eraseMode = false; toast("Mode Kuas Mask aktif") }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
-        mBtnRow.addView(makeSmallBtn("HAPUS") { edMaskView?.eraseMode = true; toast("Mode Penghapus Mask aktif") }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
-        mBtnRow.addView(makeSmallBtn("UNDO") { edMaskView?.undo() }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
-        mBtnRow.addView(makeSmallBtn("RESET") { edMaskView?.clearAll() }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        p7Mask.addView(mBtnRow)
-        p7Mask.addView(LightroomSliderView(this).apply {
-            label = "Pencahayaan Mask"; minVal = -80; maxVal = 80; defaultVal = 0; value = 0
+        val mSubLabels = arrayOf("☀ Cahaya", "◑ Warna", "✎ Kuas")
+        for (i in 0..2) {
+            val idx = i
+            val b = TextView(this).apply {
+                text = mSubLabels[i]; textSize = 11.5f; gravity = Gravity.CENTER; setPadding(dp(12), dp(6), dp(12), dp(6))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { setMaskSub(idx) }
+            }
+            maskSubBtns[i] = b; maskSubRow.addView(b)
+        }
+        setMaskSub(0)
+        p7Mask.addView(maskSubRow)
+
+        mLightWrap.addView(LightroomSliderView(this).apply {
+            label = "Pencahayaan"; minVal = -80; maxVal = 80; defaultVal = 0; value = 0; isExposureFormat = true
+            trackGradientColors = toneGrad
             onValueChanged = { v -> edMaskExp = v }
         })
-        p7Mask.addView(LightroomSliderView(this).apply {
-            label = "Kehangatan Mask"; minVal = -80; maxVal = 80; defaultVal = 0; value = 0
+        mColorWrap.addView(LightroomSliderView(this).apply {
+            label = "Temperatur"; minVal = -80; maxVal = 80; defaultVal = 0; value = 0
+            trackGradientColors = intArrayOf(Color.parseColor("#2563EB"), Color.parseColor("#636878"), Color.parseColor("#F59E0B"))
             onValueChanged = { v -> edMaskWarm = v }
         })
-        p7Mask.addView(makeBtn("TERAPKAN MASK", true) { applySelectiveMaskAction() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply { topMargin = dp(4) })
-        edPanels[7] = p7Mask; drawerInner.addView(p7Mask)
-
-        // Panel 8: Hapus / Remove (Offline + AI BYOK)
-        val p8Rem = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        p8Rem.addView(sectionTitle("HAPUS OBJEK (OFFLINE & AI BYOK)"))
-        p8Rem.addView(LightroomSliderView(this).apply {
-            label = "Ukuran Kuas Hapus"; minVal = 18; maxVal = 140; defaultVal = 56; value = 56
+        mBrushWrap.addView(LightroomSliderView(this).apply {
+            label = "Ukuran Kuas"; minVal = 18; maxVal = 140; defaultVal = 56; value = 56
             onValueChanged = { v -> edBrushSize = v.toFloat(); edMaskView?.brushSizePx = edBrushSize }
         })
-        val rCtrlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(2), 0, dp(6)) }
-        rCtrlRow.addView(makeSmallBtn("UNDO") { edMaskView?.undo() }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
-        rCtrlRow.addView(makeSmallBtn("BERSIHKAN KUAS") { edMaskView?.clearAll() }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        p8Rem.addView(rCtrlRow)
-        p8Rem.addView(makeBtn("HAPUS OBJEK (OFFLINE)", true) { applyRemoveObjectAction(useOnlineApi = false) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply { bottomMargin = dp(6) })
-        p8Rem.addView(makeBtn("HAPUS AI (BYOK API)", false) { applyRemoveObjectAction(useOnlineApi = true) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)).apply { bottomMargin = dp(6) })
-        p8Rem.addView(makeSmallBtn("KEMBALIKAN FOTO ASLI") { restoreOriginalPhotoFile() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)))
+        val mBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(2), 0, dp(2)) }
+        mBtnRow.addView(makeSmallBtn("+ MASK") { showCreateMaskSheet() }, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(4) })
+        mBtnRow.addView(makeSmallBtn("KUAS") { edMaskView?.maskMode = 0; edMaskView?.eraseMode = false; toast("Kuas aktif") }, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(4) })
+        mBtnRow.addView(makeSmallBtn("HAPUS") { edMaskView?.eraseMode = true; toast("Penghapus aktif") }, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(4) })
+        mBtnRow.addView(makeSmallBtn("UNDO") { edMaskView?.undo() }, LinearLayout.LayoutParams(0, dp(32), 1f))
+        mBrushWrap.addView(mBtnRow)
+        p7Mask.addView(mLightWrap); p7Mask.addView(mColorWrap); p7Mask.addView(mBrushWrap)
+
+        val maskFoot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(6), dp(4), 0) }
+        maskFoot.addView(TextView(this).apply {
+            text = "✕"; setTextColor(textPri); textSize = 18f; setPadding(dp(10), dp(4), dp(14), dp(4))
+            setOnClickListener { edMaskView?.clearAll(); toggleMainEdTool(4) }
+        })
+        maskFoot.addView(TextView(this).apply {
+            text = "Masking"; setTextColor(textPri); textSize = 13.5f; gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        maskFoot.addView(TextView(this).apply {
+            text = "✓"; setTextColor(Color.WHITE); textSize = 20f; typeface = Typeface.DEFAULT_BOLD; setPadding(dp(14), dp(4), dp(10), dp(4))
+            setOnClickListener { applySelectiveMaskAction() }
+        })
+        p7Mask.addView(maskFoot)
+        edPanels[7] = p7Mask; drawerInner.addView(p7Mask)
+
+        // Panel 8: Hapus / Remove (Lightroom exact: Mode dropdown Hapus/Healing/Kloning + Ukuran + Deteksi Objek + AI Generatif + Poles)
+        val p8Rem = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val remMainWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val remPolesWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+
+        val remTopRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val remModes = arrayOf("⌫ Hapus", "🩹 Healing", "⌖ Kloning")
+        val bRemMode = TextView(this).apply {
+            text = "⌫
+Hapus ▾"
+            setTextColor(Color.WHITE); textSize = 10f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#1A73E8"), 10f, Color.parseColor("#1A73E8"), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(48)).apply { rightMargin = dp(8) }
+        }
+        bRemMode.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Mode Hapus")
+                .setSingleChoiceItems(remModes, edRemoveModeIdx) { ad, which ->
+                    edRemoveModeIdx = which
+                    val shortLbl = when (which) { 1 -> "🩹
+Healing"; 2 -> "⌖
+Kloning"; else -> "⌫
+Hapus" }
+                    bRemMode.text = "$shortLbl ▾"
+                    edMaskView?.overlayColor = when (which) {
+                        1 -> Color.argb(120, 52, 211, 153)
+                        2 -> Color.argb(120, 59, 130, 246)
+                        else -> Color.argb(125, 248, 113, 113)
+                    }
+                    edMaskView?.invalidate()
+                    ad.dismiss()
+                }.show()
+        }
+        val slRemSize = LightroomSliderView(this).apply {
+            label = "Ukuran"; minVal = 14; maxVal = 140; defaultVal = 34; value = 34
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            onValueChanged = { v -> edBrushSize = v.toFloat(); edMaskView?.brushSizePx = edBrushSize }
+        }
+        remTopRow.addView(bRemMode); remTopRow.addView(slRemSize)
+        remMainWrap.addView(remTopRow)
+
+        val remSwRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(2), 0, dp(2)) }
+        remSwRow1.addView(Switch(this).apply { isChecked = edRemoveDetectObj; setOnCheckedChangeListener { _, on -> edRemoveDetectObj = on } })
+        remSwRow1.addView(TextView(this).apply { text = "Deteksi objek"; setTextColor(textPri); textSize = 12.5f; setPadding(dp(6), 0, 0, 0); layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        remMainWrap.addView(remSwRow1)
+
+        val remSwRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(2), 0, dp(2)) }
+        remSwRow2.addView(Switch(this).apply { isChecked = edRemoveAiGen; setOnCheckedChangeListener { _, on -> edRemoveAiGen = on } })
+        remSwRow2.addView(TextView(this).apply { text = "AI Generatif"; setTextColor(textPri); textSize = 12.5f; setPadding(dp(6), 0, 0, 0); layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        remSwRow2.addView(TextView(this).apply {
+            text = "✎  Poles"; setTextColor(textPri); textSize = 11.5f
+            background = roundBg(Color.parseColor("#18181F"), 8f, Color.parseColor("#4C4E5A"), 1)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener { remMainWrap.visibility = View.GONE; remPolesWrap.visibility = View.VISIBLE }
+        })
+        remMainWrap.addView(remSwRow2)
+
+        // Sub-panel Poles hapus (exact Lightroom 104616)
+        val polTop = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, dp(6)) }
+        polTop.addView(TextView(this).apply { text = "Poles hapus"; setTextColor(textPri); textSize = 13f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        polTop.addView(TextView(this).apply {
+            text = "Selesai"; setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+            background = roundBg(Color.parseColor("#1A73E8"), 16f, Color.parseColor("#1A73E8"), 0)
+            setPadding(dp(16), dp(7), dp(16), dp(7))
+            setOnClickListener { remPolesWrap.visibility = View.GONE; remMainWrap.visibility = View.VISIBLE }
+        })
+        remPolesWrap.addView(polTop)
+        val polBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(4)) }
+        polBtns.addView(makeSmallBtn("Segarkan") { edMaskView?.clearAll(); toast("Kuas disegarkan") }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
+        polBtns.addView(makeSmallBtn("Undo") { edMaskView?.undo() }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
+        polBtns.addView(makeSmallBtn("Pulihkan") { restoreOriginalPhotoFile() }, LinearLayout.LayoutParams(0, dp(36), 1f))
+        remPolesWrap.addView(polBtns)
+
+        p8Rem.addView(remMainWrap); p8Rem.addView(remPolesWrap)
+
+        val remFoot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(6), dp(4), 0) }
+        remFoot.addView(TextView(this).apply {
+            text = "✕"; setTextColor(textPri); textSize = 18f; setPadding(dp(10), dp(4), dp(14), dp(4))
+            setOnClickListener { edMaskView?.clearAll(); toggleMainEdTool(5) }
+        })
+        remFoot.addView(TextView(this).apply {
+            text = "Hapus"; setTextColor(textPri); textSize = 13.5f; gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        remFoot.addView(TextView(this).apply {
+            text = "✓"; setTextColor(Color.WHITE); textSize = 20f; typeface = Typeface.DEFAULT_BOLD; setPadding(dp(14), dp(4), dp(10), dp(4))
+            setOnClickListener { applyRemoveObjectAction(useOnlineApi = edRemoveAiGen) }
+        })
+        p8Rem.addView(remFoot)
         edPanels[8] = p8Rem; drawerInner.addView(p8Rem)
 
         edToolDrawer!!.addView(drawerInner)
@@ -1807,13 +1992,125 @@ class MainActivity : AppCompatActivity() {
         if (edActiveMain == 4 || edActiveMain == 5) {
             if (edSideBySide) { edSideBySide = false; updateEdPreviewMode() }
             mv?.visibility = View.VISIBLE
-            mv?.overlayColor = if (edActiveMain == 4) Color.argb(115, 212, 167, 44) else Color.argb(125, 248, 113, 113)
+            mv?.overlayColor = if (edActiveMain == 4) Color.argb(130, 236, 48, 86) else Color.argb(125, 248, 113, 113)
+            if (edActiveMain == 5) mv?.maskMode = 0
             mv?.eraseMode = false
             mv?.brushSizePx = edBrushSize
             mv?.invalidate()
+            edMaskDock?.visibility = if (edActiveMain == 4) View.VISIBLE else View.GONE
         } else {
             mv?.visibility = View.GONE
+            edMaskDock?.visibility = View.GONE
         }
+    }
+
+    private fun loadCustomPresetsFromPrefs() {
+        edCustomPresets.clear()
+        try {
+            val raw = prefs.getString("ed_custom_presets_json", "[]") ?: "[]"
+            val arr = org.json.JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val nm = o.optString("name", "Preset ${i + 1}")
+                val po = o.optJSONObject("params") ?: continue
+                edCustomPresets.add(nm to EditorStore.paramsFromJson(po))
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun saveCustomPresetsToPrefs() {
+        try {
+            val arr = org.json.JSONArray()
+            for ((nm, p) in edCustomPresets) {
+                arr.put(org.json.JSONObject().put("name", nm).put("params", EditorStore.paramsToJson(p)))
+            }
+            prefs.edit().putString("ed_custom_presets_json", arr.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun addCustomPreset(name: String, params: EditParams) {
+        edCustomPresets.add(name to params)
+        saveCustomPresetsToPrefs()
+        edPresetNamesRef?.add("[Custom] $name")
+        edPresetAdapterRef?.notifyDataSetChanged()
+        edPresetNamesRef?.let { if (it.isNotEmpty()) edPresetSpinnerRef?.setSelection(it.lastIndex) }
+    }
+
+    private fun showEditorMoreMenu() {
+        val items = arrayOf("Salin Pengaturan", "Tempelkan Pengaturan", "Buat Preset (Custom)")
+        AlertDialog.Builder(this)
+            .setTitle("Pengaturan Edit")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        edCopiedSettings = edParams.deepCopy()
+                        toast("Pengaturan disalin!")
+                    }
+                    1 -> {
+                        val cp = edCopiedSettings
+                        if (cp == null) { toast("Belum ada pengaturan yang disalin."); return@setItems }
+                        applyParamsInto(cp, edParams)
+                        pushEdHistory("Tempel Pengaturan")
+                        syncSlidersFromParams(); markCurrentEdited(); saveEdState(); scheduleInstantThenCrisp()
+                        toast("Pengaturan ditempel!")
+                    }
+                    2 -> {
+                        val etPName = makeInput("Nama preset kustom", InputType.TYPE_CLASS_TEXT)
+                        AlertDialog.Builder(this)
+                            .setTitle("Buat Preset Custom")
+                            .setView(etPName)
+                            .setPositiveButton("BUAT PRESET") { _, _ ->
+                                val nm = etPName.text.toString().trim().ifEmpty { "Custom ${edCustomPresets.size + 1}" }
+                                addCustomPreset(nm, edParams.deepCopy())
+                                toast("Preset '[Custom] $nm' dibuat & muncul di menu Preset!")
+                            }
+                            .setNegativeButton("BATAL", null).show()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showCreateMaskSheet() {
+        val dlg = Dialog(this)
+        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg(Color.parseColor("#18181E"), 16f, Color.parseColor("#383A46"), 1)
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+            minimumWidth = (resources.displayMetrics.widthPixels * 0.88f).toInt()
+        }
+        box.addView(TextView(this).apply {
+            text = "Buat Mask baru"; setTextColor(Color.WHITE); textSize = 15.5f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(4), dp(2), dp(4), dp(10))
+        })
+        val maskOpts = arrayOf(
+            "👤   Pilih Subjek" to 3,
+            "☁   Pilih Langit" to 4,
+            "🖼   Pilih Latar Belakang" to 5,
+            "🖌   Brush" to 0,
+            "▤   Gradien Linier" to 1,
+            "◎   Gradien Radial" to 2,
+            "💧   Rentang Warna" to 2,
+            "☀   Rentang Luminans" to 1
+        )
+        for ((lbl, mode) in maskOpts) {
+            val row = TextView(this).apply {
+                text = lbl; setTextColor(textPri); textSize = 13.5f
+                background = roundBg(Color.parseColor("#22222A"), 10f, Color.parseColor("#32343F"), 1)
+                setPadding(dp(14), dp(11), dp(14), dp(11))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+                setOnClickListener {
+                    edMaskView?.setAutoMaskMode(mode)
+                    edMaskView?.showOverlay = true
+                    dlg.dismiss()
+                    toast("Mask aktif: ${lbl.substringAfter("   ")}")
+                }
+            }
+            box.addView(row)
+        }
+        dlg.setContentView(box)
+        dlg.show()
     }
 
     private fun pushEdHistory(label: String) {
@@ -2250,11 +2547,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleEditorPreview(finalPass: Boolean = false) {
         val src = (if (finalPass) edOrigPreview else edDragPreview) ?: edOrigPreview ?: return
+        val myGen = edRenderGen.incrementAndGet()
         edRenderJob?.cancel()
         val snapshot = edParams.deepCopy()
         edRenderJob = uiScope.launch {
-            if (!finalPass) delay(25)
-            val edited = withContext(Dispatchers.Default) { PhotoEngine.applyEdits(src, snapshot) }
+            if (!finalPass) delay(20)
+            if (edRenderGen.get() != myGen) return@launch
+            val edited = withContext(Dispatchers.Default) {
+                PhotoEngine.applyEdits(src, snapshot) { edRenderGen.get() != myGen }
+            }
+            if (edRenderGen.get() != myGen) {
+                edited.recycle()
+                return@launch
+            }
             edEditPreview = edited
             if (!edShowBefore) ivEdPreview?.setImageBitmap(edited)
         }
@@ -2263,14 +2568,21 @@ class MainActivity : AppCompatActivity() {
     private fun scheduleInstantThenCrisp() {
         val fastSrc = edDragPreview ?: edOrigPreview ?: return
         val crispSrc = edOrigPreview ?: fastSrc
+        val myGen = edRenderGen.incrementAndGet()
         edRenderJob?.cancel()
         val snapshot = edParams.deepCopy()
         edRenderJob = uiScope.launch {
-            val fast = withContext(Dispatchers.Default) { PhotoEngine.applyEdits(fastSrc, snapshot) }
+            val fast = withContext(Dispatchers.Default) {
+                PhotoEngine.applyEdits(fastSrc, snapshot) { edRenderGen.get() != myGen }
+            }
+            if (edRenderGen.get() != myGen) { fast.recycle(); return@launch }
             edEditPreview = fast
             if (!edShowBefore) ivEdPreview?.setImageBitmap(fast)
             if (crispSrc != fastSrc) {
-                val crisp = withContext(Dispatchers.Default) { PhotoEngine.applyEdits(crispSrc, snapshot) }
+                val crisp = withContext(Dispatchers.Default) {
+                    PhotoEngine.applyEdits(crispSrc, snapshot) { edRenderGen.get() != myGen }
+                }
+                if (edRenderGen.get() != myGen) { crisp.recycle(); return@launch }
                 edEditPreview = crisp
                 if (!edShowBefore) ivEdPreview?.setImageBitmap(crisp)
             }
