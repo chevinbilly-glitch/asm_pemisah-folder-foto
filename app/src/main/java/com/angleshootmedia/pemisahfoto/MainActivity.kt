@@ -1599,8 +1599,7 @@ class MainActivity : AppCompatActivity() {
         val remTopRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val remModes = arrayOf("⌫ Hapus", "🩹 Healing", "⌖ Kloning")
         val bRemMode = TextView(this).apply {
-            text = "⌫
-Hapus ▾"
+            text = "⌫\nHapus ▾"
             setTextColor(Color.WHITE); textSize = 10f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
             background = roundBg(Color.parseColor("#1A73E8"), 10f, Color.parseColor("#1A73E8"), 0)
             layoutParams = LinearLayout.LayoutParams(dp(56), dp(48)).apply { rightMargin = dp(8) }
@@ -1610,10 +1609,7 @@ Hapus ▾"
                 .setTitle("Mode Hapus")
                 .setSingleChoiceItems(remModes, edRemoveModeIdx) { ad, which ->
                     edRemoveModeIdx = which
-                    val shortLbl = when (which) { 1 -> "🩹
-Healing"; 2 -> "⌖
-Kloning"; else -> "⌫
-Hapus" }
+                    val shortLbl = when (which) { 1 -> "🩹\nHealing"; 2 -> "⌖\nKloning"; else -> "⌫\nHapus" }
                     bRemMode.text = "$shortLbl ▾"
                     edMaskView?.overlayColor = when (which) {
                         1 -> Color.argb(120, 52, 211, 153)
@@ -2048,11 +2044,14 @@ Hapus" }
                     }
                     1 -> {
                         val cp = edCopiedSettings
-                        if (cp == null) { toast("Belum ada pengaturan yang disalin."); return@setItems }
-                        applyParamsInto(cp, edParams)
-                        pushEdHistory("Tempel Pengaturan")
-                        syncSlidersFromParams(); markCurrentEdited(); saveEdState(); scheduleInstantThenCrisp()
-                        toast("Pengaturan ditempel!")
+                        if (cp == null) {
+                            toast("Belum ada pengaturan yang disalin.")
+                        } else {
+                            applyParamsInto(cp, edParams)
+                            pushEdHistory("Tempel Pengaturan")
+                            syncSlidersFromParams(); markCurrentEdited(); saveEdState(); scheduleInstantThenCrisp()
+                            toast("Pengaturan ditempel!")
+                        }
                     }
                     2 -> {
                         val etPName = makeInput("Nama preset kustom", InputType.TYPE_CLASS_TEXT)
