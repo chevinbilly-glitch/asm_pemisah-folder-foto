@@ -31,18 +31,26 @@ data class GridSplitOptions(
     val templateIdx: Int = 0,        // 0=Clean, 1=Gradasi Menyatu, 2=Editorial Magazine, 3=Polaroid Split, 4=Film 35mm, 5=Minimal Border
     val showBanner: Boolean = false,
     val bannerText: String = "ANGLE SHOOT MEDIA",
-    val bannerPos: Int = 0           // 0=Atas, 1=Tengah, 2=Bawah
+    val bannerPos: Int = 0,          // 0=Atas, 1=Tengah, 2=Bawah
+    val panX: Float = 0f,            // -1f..1f
+    val panY: Float = 0f,            // -1f..1f
+    val zoom: Float = 1f             // 1f..3f
 )
 
 data class CollageStyleOptions(
     val spacingPx: Int = 12,
     val cornerRadiusPx: Float = 14f,
     val bgColor: Int = Color.WHITE,
+    val autoBgFromPhoto: Boolean = false,
     val gradientMode: Int = 0,       // 0=Polos, 1=Blend Antar Foto, 2=Gradasi Gelap, 3=Gradasi Emas, 4=Gradasi Pastel, 5=Kabut Putih
-    val gradientStrength: Int = 55,  // 0..100
+    val gradientStrength: Int = 55,  // 0..1000
     val styleTemplateIdx: Int = 0,   // 0=Clean, 1=Gradasi Menyatu, 2=Sinematik Dark, 3=Editorial Magazine, 4=Polaroid, 5=Film 35mm, 6=Golden Luxury, 7=Soft Pastel
     val showBanner: Boolean = false,
-    val bannerText: String = "ANGLE SHOOT MEDIA"
+    val bannerText: String = "ANGLE SHOOT MEDIA",
+    val slotPanX: FloatArray = FloatArray(10),
+    val slotPanY: FloatArray = FloatArray(10),
+    val slotZoom: FloatArray = FloatArray(10) { 1f },
+    val activeSlotIdx: Int = -1
 )
 
 object CollageEngine {
@@ -177,17 +185,53 @@ object CollageEngine {
         )
     }
 
-    private fun centerCropRect(bw: Int, bh: Int, targetAspect: Float): Rect {
+    private fun centerCropRect(bw: Int, bh: Int, targetAspect: Float, panX: Float = 0f, panY: Float = 0f, zoom: Float = 1f): Rect {
+        val z = zoom.coerceIn(1f, 3.5f)
         val curAspect = bw.toFloat() / bh.coerceAtLeast(1)
-        return if (curAspect > targetAspect) {
-            val newW = (bh * targetAspect).toInt().coerceIn(1, bw)
-            val ox = (bw - newW) / 2
-            Rect(ox, 0, ox + newW, bh)
+        val baseW: Float
+        val baseH: Float
+        if (curAspect > targetAspect) {
+            baseH = bh.toFloat()
+            baseW = (bh * targetAspect).coerceIn(1f, bw.toFloat())
         } else {
-            val newH = (bw / targetAspect).toInt().coerceIn(1, bh)
-            val oy = (bh - newH) / 2
-            Rect(0, oy, bw, oy + newH)
+            baseW = bw.toFloat()
+            baseH = (bw / targetAspect).coerceIn(1f, bh.toFloat())
         }
+        val cropW = (baseW / z).toInt().coerceIn(1, bw)
+        val cropH = (baseH / z).toInt().coerceIn(1, bh)
+        val maxOffX = max(0, bw - cropW)
+        val maxOffY = max(0, bh - cropH)
+        val cx = (maxOffX * 0.5f - panX.coerceIn(-1f, 1f) * maxOffX * 0.5f).toInt().coerceIn(0, maxOffX)
+        val cy = (maxOffY * 0.5f - panY.coerceIn(-1f, 1f) * maxOffY * 0.5f).toInt().coerceIn(0, maxOffY)
+        return Rect(cx, cy, cx + cropW, cy + cropH)
+    }
+
+    fun extractPhotoPalette(bitmaps: List<Bitmap>): Pair<Int, Int> {
+        if (bitmaps.isEmpty()) return Color.parseColor("#181920") to Color.parseColor("#2A2D3A")
+        var rTop = 0L; var gTop = 0L; var bTop = 0L; var cTop = 0L
+        var rBot = 0L; var gBot = 0L; var bBot = 0L; var cBot = 0L
+        for (bmp in bitmaps.take(4)) {
+            val w = bmp.width; val h = bmp.height
+            if (w < 4 || h < 4) continue
+            val sx = max(1, w / 16); val sy = max(1, h / 16)
+            var y = 0
+            while (y < h) {
+                var x = 0
+                while (x < w) {
+                    val p = bmp.getPixel(x, y)
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    if (y < h / 2) { rTop += r; gTop += g; bTop += b; cTop++ }
+                    else { rBot += r; gBot += g; bBot += b; cBot++ }
+                    x += sx
+                }
+                y += sy
+            }
+        }
+        val col1 = if (cTop > 0) Color.rgb((rTop / cTop).toInt(), (gTop / cTop).toInt(), (bTop / cTop).toInt()) else Color.parseColor("#1C1D24")
+        val col2 = if (cBot > 0) Color.rgb((rBot / cBot).toInt(), (gBot / cBot).toInt(), (bBot / cBot).toInt()) else col1
+        return col1 to col2
     }
 
     private fun drawFilmSprockets(c: Canvas, w: Float, h: Float, barH: Float) {
@@ -250,7 +294,7 @@ object CollageEngine {
 
     private fun composeGridCanvas(src: Bitmap, opt: GridSplitOptions): Bitmap {
         val targetTotalAspect = (opt.cols.toFloat() * opt.tileAspect) / opt.rows.coerceAtLeast(1)
-        val crop = centerCropRect(src.width, src.height, targetTotalAspect)
+        val crop = centerCropRect(src.width, src.height, targetTotalAspect, opt.panX, opt.panY, opt.zoom)
         val cropped = Bitmap.createBitmap(src, crop.left, crop.top, crop.width(), crop.height())
         val out = cropped.copy(Bitmap.Config.ARGB_8888, true)
         if (cropped != src) cropped.recycle()
@@ -431,26 +475,32 @@ object CollageEngine {
         val canvas = Canvas(out)
         val wF = outW.toFloat(); val hF = outH.toFloat()
 
-        // 1. Background (Solid or Gradient based on gradientMode / styleTemplateIdx)
+        // 1. Background (Auto-adapt from photo palette, Solid, or Gradient)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        when (opt.gradientMode) {
-            2 -> {
-                bgPaint.shader = LinearGradient(0f, 0f, wF, hF, Color.parseColor("#0B0C12"), Color.parseColor("#232536"), Shader.TileMode.CLAMP)
-                canvas.drawRect(0f, 0f, wF, hF, bgPaint)
+        if (opt.autoBgFromPhoto && bitmaps.isNotEmpty()) {
+            val (c1, c2) = extractPhotoPalette(bitmaps)
+            bgPaint.shader = LinearGradient(0f, 0f, wF, hF, c1, c2, Shader.TileMode.CLAMP)
+            canvas.drawRect(0f, 0f, wF, hF, bgPaint)
+        } else {
+            when (opt.gradientMode) {
+                2 -> {
+                    bgPaint.shader = LinearGradient(0f, 0f, wF, hF, Color.parseColor("#0B0C12"), Color.parseColor("#232536"), Shader.TileMode.CLAMP)
+                    canvas.drawRect(0f, 0f, wF, hF, bgPaint)
+                }
+                3 -> {
+                    bgPaint.shader = LinearGradient(0f, 0f, wF, hF, Color.parseColor("#1A140B"), Color.parseColor("#6B4E16"), Shader.TileMode.CLAMP)
+                    canvas.drawRect(0f, 0f, wF, hF, bgPaint)
+                }
+                4 -> {
+                    bgPaint.shader = LinearGradient(0f, 0f, wF, hF, Color.parseColor("#F9EFE6"), Color.parseColor("#EAD2C4"), Shader.TileMode.CLAMP)
+                    canvas.drawRect(0f, 0f, wF, hF, bgPaint)
+                }
+                5 -> {
+                    bgPaint.shader = LinearGradient(0f, 0f, 0f, hF, Color.WHITE, Color.parseColor("#EAECEF"), Shader.TileMode.CLAMP)
+                    canvas.drawRect(0f, 0f, wF, hF, bgPaint)
+                }
+                else -> canvas.drawColor(opt.bgColor)
             }
-            3 -> {
-                bgPaint.shader = LinearGradient(0f, 0f, wF, hF, Color.parseColor("#1A140B"), Color.parseColor("#6B4E16"), Shader.TileMode.CLAMP)
-                canvas.drawRect(0f, 0f, wF, hF, bgPaint)
-            }
-            4 -> {
-                bgPaint.shader = LinearGradient(0f, 0f, wF, hF, Color.parseColor("#F9EFE6"), Color.parseColor("#EAD2C4"), Shader.TileMode.CLAMP)
-                canvas.drawRect(0f, 0f, wF, hF, bgPaint)
-            }
-            5 -> {
-                bgPaint.shader = LinearGradient(0f, 0f, 0f, hF, Color.WHITE, Color.parseColor("#EAECEF"), Shader.TileMode.CLAMP)
-                canvas.drawRect(0f, 0f, wF, hF, bgPaint)
-            }
-            else -> canvas.drawColor(opt.bgColor)
         }
 
         val effSpacing = if (opt.gradientMode == 1) 0 else opt.spacingPx
@@ -474,8 +524,11 @@ object CollageEngine {
             textAlign = Paint.Align.CENTER
         }
 
-        val strength = (opt.gradientStrength.coerceIn(0, 100) / 100f)
-        val isBlendMode = (opt.gradientMode == 1 && strength > 0.01f)
+        val rawPct = opt.gradientStrength.coerceIn(0, 1000)
+        // Smooth nonlinear curve: 0..1000% maps to deep seamless blend (up to 48% overlap & 56% feather!)
+        val blendNorm = (rawPct / 1000f).coerceIn(0f, 1f)
+        val strength = (rawPct / 100f).coerceIn(0f, 1f)
+        val isBlendMode = (opt.gradientMode == 1 && rawPct > 0)
 
         for ((i, slot) in template.slots.withIndex()) {
             val dst = RectF(
@@ -486,37 +539,44 @@ object CollageEngine {
             )
             if (dst.width() <= 2f || dst.height() <= 2f) continue
 
+            val sPanX = if (i < opt.slotPanX.size) opt.slotPanX[i] else 0f
+            val sPanY = if (i < opt.slotPanY.size) opt.slotPanY[i] else 0f
+            val sZoom = if (i < opt.slotZoom.size) opt.slotZoom[i] else 1f
             val bmp = if (i < bitmaps.size) bitmaps[i] else null
             if (isBlendMode && bmp != null) {
-                // Soft gradient feathering on shared inner edges so photos blend smoothly into each other
-                val overlap = min(dst.width(), dst.height()) * (0.08f * strength)
+                // Deep seamless cross-fade overlap & multi-stop feather (0..1000%)
+                val overlapFrac = 0.06f + 0.42f * kotlin.math.sqrt(blendNorm.toDouble()).toFloat()
+                val overlapW = dst.width() * overlapFrac
+                val overlapH = dst.height() * overlapFrac
                 val ext = RectF(
-                    max(padOuter, dst.left - if (slot.left > 0.01f) overlap else 0f),
-                    max(padOuter + topExtra, dst.top - if (slot.top > 0.01f) overlap else 0f),
-                    min(outW - padOuter, dst.right + if (slot.right < 0.99f) overlap else 0f),
-                    min(outH - padOuter - botExtra, dst.bottom + if (slot.bottom < 0.99f) overlap else 0f)
+                    max(padOuter, dst.left - if (slot.left > 0.01f) overlapW else 0f),
+                    max(padOuter + topExtra, dst.top - if (slot.top > 0.01f) overlapH else 0f),
+                    min(outW - padOuter, dst.right + if (slot.right < 0.99f) overlapW else 0f),
+                    min(outH - padOuter - botExtra, dst.bottom + if (slot.bottom < 0.99f) overlapH else 0f)
                 )
                 val layer = canvas.saveLayer(ext, null)
-                val srcRect = centerCropRect(bmp.width, bmp.height, ext.width() / ext.height())
+                val srcRect = centerCropRect(bmp.width, bmp.height, ext.width() / ext.height(), sPanX, sPanY, sZoom)
                 canvas.drawBitmap(bmp, srcRect, ext, paint)
 
                 val pFade = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
-                val featherW = ext.width() * (0.16f + 0.16f * strength)
-                val featherH = ext.height() * (0.16f + 0.16f * strength)
+                val featherFrac = 0.14f + 0.44f * kotlin.math.sqrt(blendNorm.toDouble()).toFloat()
+                val featherW = ext.width() * featherFrac
+                val featherH = ext.height() * featherFrac
+                val midAlphaCol = Color.argb(150, 0, 0, 0)
                 if (slot.left > 0.01f) {
-                    pFade.shader = LinearGradient(ext.left, 0f, ext.left + featherW, 0f, Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP)
+                    pFade.shader = LinearGradient(ext.left, 0f, ext.left + featherW, 0f, intArrayOf(Color.TRANSPARENT, midAlphaCol, Color.BLACK), floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
                     canvas.drawRect(ext.left, ext.top, ext.left + featherW, ext.bottom, pFade)
                 }
                 if (slot.right < 0.99f) {
-                    pFade.shader = LinearGradient(ext.right - featherW, 0f, ext.right, 0f, Color.BLACK, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+                    pFade.shader = LinearGradient(ext.right - featherW, 0f, ext.right, 0f, intArrayOf(Color.BLACK, midAlphaCol, Color.TRANSPARENT), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
                     canvas.drawRect(ext.right - featherW, ext.top, ext.right, ext.bottom, pFade)
                 }
                 if (slot.top > 0.01f) {
-                    pFade.shader = LinearGradient(0f, ext.top, 0f, ext.top + featherH, Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP)
+                    pFade.shader = LinearGradient(0f, ext.top, 0f, ext.top + featherH, intArrayOf(Color.TRANSPARENT, midAlphaCol, Color.BLACK), floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
                     canvas.drawRect(ext.left, ext.top, ext.right, ext.top + featherH, pFade)
                 }
                 if (slot.bottom < 0.99f) {
-                    pFade.shader = LinearGradient(0f, ext.bottom - featherH, 0f, ext.bottom, Color.BLACK, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+                    pFade.shader = LinearGradient(0f, ext.bottom - featherH, 0f, ext.bottom, intArrayOf(Color.BLACK, midAlphaCol, Color.TRANSPARENT), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
                     canvas.drawRect(ext.left, ext.bottom - featherH, ext.right, ext.bottom, pFade)
                 }
                 canvas.restoreToCount(layer)
@@ -529,7 +589,7 @@ object CollageEngine {
                     canvas.clipRect(dst)
                 }
                 if (bmp != null) {
-                    val srcRect = centerCropRect(bmp.width, bmp.height, dst.width() / dst.height())
+                    val srcRect = centerCropRect(bmp.width, bmp.height, dst.width() / dst.height(), sPanX, sPanY, sZoom)
                     canvas.drawBitmap(bmp, srcRect, dst, paint)
                 } else {
                     canvas.drawRect(dst, emptyPaint)
@@ -548,6 +608,16 @@ object CollageEngine {
                     else canvas.drawRect(dst, pStroke)
                 }
             }
+
+            // Active slot preview highlight (never shown during HD export when activeSlotIdx == -1)
+            if (opt.activeSlotIdx == i) {
+                val pAct = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#D4A72C")
+                    style = Paint.Style.STROKE
+                    strokeWidth = max(4f, outW * 0.006f)
+                }
+                canvas.drawRect(dst.left + 2f, dst.top + 2f, dst.right - 2f, dst.bottom - 2f, pAct)
+            }
         }
 
         // 2. Atmospheric Gradient Overlay across collage (modes 2, 3, 4, 5)
@@ -558,7 +628,7 @@ object CollageEngine {
                 4 -> Color.rgb(245, 218, 200)
                 else -> Color.rgb(255, 255, 255)
             }
-            val aEdge = (145f * strength).toInt().coerceIn(0, 210)
+            val aEdge = (145f * (0.35f + 0.65f * blendNorm) * if (rawPct > 0) 1f else 0f).toInt().coerceIn(0, 235)
             val pOv = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = RadialGradient(
                     wF * 0.5f, hF * 0.5f, max(wF, hF) * 0.72f,

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PointF
 import android.net.Uri
+import android.provider.OpenableColumns
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -47,9 +48,40 @@ object EditorStore {
      * Copies imported photo into persistent app-private storage so photos NEVER disappear
      * after closing or restarting the app (temporary content:// picker URIs expire).
      */
+    fun queryUriDisplayName(context: Context, src: Uri): String {
+        if (src.scheme == "file") {
+            val raw = src.path?.let { File(it).name } ?: ""
+            if (raw.isNotBlank()) return raw
+        }
+        try {
+            context.contentResolver.query(src, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val n = c.getString(idx)
+                        if (!n.isNullOrBlank()) return n
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        val seg = src.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: ""
+        return seg.ifBlank { "IMG_${System.currentTimeMillis()}.jpg" }
+    }
+
+    fun extractOriginalFileName(context: Context, uri: Uri): String {
+        val raw = queryUriDisplayName(context, uri)
+        val sep = raw.indexOf("__")
+        return if (sep in 1..20 && sep + 2 < raw.length) raw.substring(sep + 2) else raw
+    }
+
     fun importToPersistentUri(context: Context, src: Uri): Uri? {
         return try {
-            val outFile = File(libraryDir(context), "ed_${UUID.randomUUID()}.jpg")
+            val rawName = queryUriDisplayName(context, src)
+                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                .ifBlank { "IMG_${System.currentTimeMillis()}.jpg" }
+            val shortId = UUID.randomUUID().toString().substring(0, 8)
+            val finalName = if (rawName.contains('.')) "${shortId}__${rawName}" else "${shortId}__${rawName}.jpg"
+            val outFile = File(libraryDir(context), finalName)
             context.contentResolver.openInputStream(src)?.use { inp ->
                 outFile.outputStream().use { out -> inp.copyTo(out) }
             } ?: return null
