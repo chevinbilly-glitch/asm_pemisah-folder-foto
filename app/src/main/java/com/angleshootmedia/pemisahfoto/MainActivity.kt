@@ -174,6 +174,11 @@ class MainActivity : AppCompatActivity() {
     private var cgHiWheel: ColorWheelView? = null
     private var edRenderJob: Job? = null
     private val edSliders = mutableMapOf<String, LightroomSliderView>()
+    private val edHistory = mutableListOf<Pair<String, EditParams>>()
+    private var edHistoryIdx = -1
+    private val edRecentPresets = mutableListOf<Int>()
+    private var edRecentRow: LinearLayout? = null
+    private var onWatermarkFilePicked: ((String) -> Unit)? = null
 
     // --- 05 SETTINGS STATE ---
     private var tvPerfInfo: TextView? = null
@@ -226,6 +231,28 @@ class MainActivity : AppCompatActivity() {
                 refreshEdGallery()
                 toast("${imported.size} foto tersimpan permanen di AS_Media!")
                 if (edLibrary.size == imported.size && imported.size == 1) openEdDetail(imported[0])
+            }
+        }
+    }
+    private val pickWatermarkLogo = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            uiScope.launch {
+                val savedPath = withContext(Dispatchers.IO) {
+                    try {
+                        val outFile = java.io.File(filesDir, "as_media_watermark_logo.png")
+                        contentResolver.openInputStream(uri)?.use { inp ->
+                            outFile.outputStream().use { out -> inp.copyTo(out) }
+                        }
+                        if (outFile.exists() && outFile.length() > 0) outFile.absolutePath else null
+                    } catch (_: Exception) { null }
+                }
+                if (savedPath != null) {
+                    prefs.edit().putString("exp_wm_logo_path", savedPath).apply()
+                    onWatermarkFilePicked?.invoke(savedPath)
+                    toast("Logo watermark tersimpan!")
+                } else {
+                    toast("Gagal memuat file logo watermark.")
+                }
             }
         }
     }
@@ -910,11 +937,23 @@ class MainActivity : AppCompatActivity() {
         val detTop = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#0E0E13"))
-            setPadding(dp(4), dp(8), dp(8), dp(8))
+            setBackgroundColor(Color.argb(110, 8, 8, 12))
+            setPadding(dp(4), dp(6), dp(8), dp(6))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.TOP
+            }
         }
         val bBack = makeTopIconBtn("←") { closeEdDetail() }
         val spacer = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
+        val bUndo = TextView(this).apply {
+            text = "↶▾"
+            setTextColor(textPri)
+            textSize = 16.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            setOnClickListener { showEdHistoryPopup() }
+        }
         val bSplitBA = makeTopIconBtn("B|A") {
             edSideBySide = !edSideBySide
             updateEdPreviewMode()
@@ -938,14 +977,14 @@ class MainActivity : AppCompatActivity() {
         }
         detTop.addView(bBack)
         detTop.addView(spacer)
+        detTop.addView(bUndo)
         detTop.addView(bSplitBA)
         detTop.addView(bInfo)
         detTop.addView(bDel)
         detTop.addView(bSave)
         edTopBarRef = detTop
-        detRoot.addView(detTop)
 
-        // Single preview OR Side-by-Side BEFORE | AFTER container
+        // Full-bleed preview stage with transparent floating top bar!
         val previewBox = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#08080B"))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -995,13 +1034,14 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                topMargin = dp(12)
+                topMargin = dp(52)
             }
         }
         previewBox.addView(ivEdPreview)
         previewBox.addView(edSideWrap)
         previewBox.addView(edMaskView)
         previewBox.addView(tvHoldBadge)
+        previewBox.addView(detTop)
         detRoot.addView(previewBox)
 
         // Bottom Lightroom Chrome (collapsible cleanly on 1-tap photo!)
@@ -1023,23 +1063,55 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(8), dp(12), dp(10))
         }
 
-        // Panel 0: Tindakan / Otomatis
+        // Panel 0: Tindakan / Otomatis (JPG/RAW aware + Preset Sering/Baru Dipakai + Respon Instan)
         val p0Auto = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        p0Auto.addView(makeBtn("OTOMATIS (AUTO ENHANCE)", true) {
-            PresetCatalog.applyPreset(1, edIsJpgMode, edParams)
-            syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview(true)
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply { bottomMargin = dp(6) })
-        val qRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        qRow.addView(makeSmallBtn("B&W CEPAT") {
+        val actRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(6)) }
+        actRow.addView(makeBtn("AUTO ENHANCE", true) {
+            if (edIsJpgMode) {
+                edParams.exposure = 6; edParams.contrast = 8; edParams.highlights = -18; edParams.shadows = 20
+                edParams.whites = 4; edParams.blacks = -4; edParams.vibrance = 10; edParams.clarity = 6
+            } else {
+                edParams.exposure = 12; edParams.contrast = 16; edParams.highlights = -42; edParams.shadows = 45
+                edParams.whites = 10; edParams.blacks = -10; edParams.vibrance = 16; edParams.clarity = 14
+            }
+            edParams.bwMode = false
+            pushEdHistory("Auto Enhance (${if (edIsJpgMode) "JPG" else "RAW"})")
+            syncSlidersFromParams(); markCurrentEdited(); scheduleInstantThenCrisp()
+        }, LinearLayout.LayoutParams(0, dp(38), 1.35f).apply { rightMargin = dp(4) })
+        actRow.addView(makeSmallBtn("B&W") {
             edParams.bwMode = !edParams.bwMode
-            if (edParams.bwMode) edParams.saturation = -100 else edParams.saturation = 0
-            syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview(true)
-        }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
-        qRow.addView(makeSmallBtn("HDR POP") {
-            edParams.highlights = -35; edParams.shadows = 42; edParams.clarity = 22; edParams.dehaze = 12; edParams.vibrance = 16
-            syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview(true)
-        }, LinearLayout.LayoutParams(0, dp(38), 1f))
-        p0Auto.addView(qRow)
+            if (edParams.bwMode) {
+                edParams.saturation = -100
+                if (edIsJpgMode) { edParams.contrast = 14; edParams.highlights = -12; edParams.shadows = 14; edParams.clarity = 10 }
+                else { edParams.contrast = 28; edParams.highlights = -30; edParams.shadows = 26; edParams.whites = 12; edParams.blacks = -18; edParams.clarity = 20 }
+            } else {
+                edParams.saturation = 0
+            }
+            pushEdHistory("B&W (${if (edIsJpgMode) "JPG" else "RAW"})")
+            syncSlidersFromParams(); markCurrentEdited(); scheduleInstantThenCrisp()
+        }, LinearLayout.LayoutParams(0, dp(38), 0.85f).apply { rightMargin = dp(4) })
+        actRow.addView(makeSmallBtn("HDR POP") {
+            edParams.bwMode = false
+            if (edIsJpgMode) {
+                edParams.highlights = -24; edParams.shadows = 28; edParams.clarity = 14; edParams.dehaze = 8; edParams.vibrance = 12
+            } else {
+                edParams.highlights = -58; edParams.shadows = 62; edParams.whites = 12; edParams.blacks = -10
+                edParams.clarity = 28; edParams.dehaze = 18; edParams.vibrance = 22
+            }
+            pushEdHistory("HDR Pop (${if (edIsJpgMode) "JPG" else "RAW"})")
+            syncSlidersFromParams(); markCurrentEdited(); scheduleInstantThenCrisp()
+        }, LinearLayout.LayoutParams(0, dp(38), 0.9f))
+        p0Auto.addView(actRow)
+        p0Auto.addView(TextView(this).apply {
+            text = "PRESET SERING / BARU DIPAKAI (${if (edIsJpgMode) "JPG" else "RAW"})"
+            setTextColor(textMuted); textSize = 10f; typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(2), 0, dp(4))
+        })
+        val recScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        edRecentRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        recScroll.addView(edRecentRow)
+        p0Auto.addView(recScroll)
+        loadRecentPresets()
+        refreshRecentPresetRow()
         edPanels[0] = p0Auto; drawerInner.addView(p0Auto)
 
         // Panel 1: Preset (38 + Custom Saver + Mode JPG/RAW)
@@ -1060,18 +1132,22 @@ class MainActivity : AppCompatActivity() {
         val prBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         prBtnRow.addView(makeBtn("TERAPKAN", true) {
             val idx = spPreset.selectedItemPosition
-            if (idx < PresetCatalog.NAMES.size) PresetCatalog.applyPreset(idx, edIsJpgMode, edParams)
-            else {
+            if (idx < PresetCatalog.NAMES.size) {
+                PresetCatalog.applyPreset(idx, edIsJpgMode, edParams)
+                recordRecentPreset(idx)
+                pushEdHistory("Preset: ${PresetCatalog.NAMES[idx]}")
+            } else {
                 val ci = idx - PresetCatalog.NAMES.size
                 if (ci in edCustomPresets.indices) {
                     val copy = edCustomPresets[ci].second.deepCopy()
                     copy.watermarkText = edParams.watermarkText
                     copy.rotationDeg = edParams.rotationDeg
                     applyParamsInto(copy, edParams)
+                    pushEdHistory("Preset: ${edCustomPresets[ci].first}")
                 }
             }
-            syncSlidersFromParams(); markCurrentEdited(); scheduleEditorPreview(true)
-        }, LinearLayout.LayoutParams(0, dp(40), 2f).apply { rightMargin = dp(4) })
+            syncSlidersFromParams(); markCurrentEdited(); scheduleInstantThenCrisp()
+        }, LinearLayout.LayoutParams(0, dp(38), 1.5f).apply { rightMargin = dp(4) })
         prBtnRow.addView(makeBtn("+ SIMPAN", false) {
             val etPName = makeInput("Nama preset kustom", InputType.TYPE_CLASS_TEXT)
             AlertDialog.Builder(this)
@@ -1086,7 +1162,26 @@ class MainActivity : AppCompatActivity() {
                     toast("Preset '$nm' tersimpan!")
                 }
                 .setNegativeButton("BATAL", null).show()
-        }, LinearLayout.LayoutParams(0, dp(40), 1f))
+        }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        prBtnRow.addView(makeSmallBtn("HAPUS") {
+            val idx = spPreset.selectedItemPosition
+            if (idx >= PresetCatalog.NAMES.size) {
+                val ci = idx - PresetCatalog.NAMES.size
+                if (ci in edCustomPresets.indices) {
+                    val nm = edCustomPresets[ci].first
+                    edCustomPresets.removeAt(ci)
+                    presetNamesAll.removeAt(idx)
+                    presetAdapter.notifyDataSetChanged()
+                    spPreset.setSelection(0)
+                    toast("Preset kustom '$nm' dihapus.")
+                }
+            } else {
+                edParams.reset()
+                pushEdHistory("Hapus Efek Preset")
+                syncSlidersFromParams(); saveEdState(); scheduleInstantThenCrisp()
+                toast("Efek preset dibersihkan dari foto (preset bawaan tetap aman).")
+            }
+        }, LinearLayout.LayoutParams(0, dp(38), 0.85f))
         p1Preset.addView(sectionTitle("PRESET (${PresetCatalog.NAMES.size}+ PRESET — JPG & RAW)"))
         p1Preset.addView(spMode); p1Preset.addView(spPreset); p1Preset.addView(prBtnRow)
         edPanels[1] = p1Preset; drawerInner.addView(p1Preset)
@@ -1721,6 +1816,134 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun pushEdHistory(label: String) {
+        while (edHistory.size > edHistoryIdx + 1) edHistory.removeAt(edHistory.lastIndex)
+        edHistory.add(label to edParams.deepCopy())
+        if (edHistory.size > 40) edHistory.removeAt(0)
+        edHistoryIdx = edHistory.lastIndex
+    }
+
+    private fun undoEdStep() {
+        if (edHistoryIdx > 0) {
+            edHistoryIdx--
+            applyParamsInto(edHistory[edHistoryIdx].second, edParams)
+            syncSlidersFromParams(); markCurrentEdited(); saveEdState(); scheduleInstantThenCrisp()
+            toast("Undo: ${edHistory[edHistoryIdx].first}")
+        } else {
+            toast("Sudah di langkah paling awal.")
+        }
+    }
+
+    private fun redoEdStep() {
+        if (edHistoryIdx in 0 until edHistory.lastIndex) {
+            edHistoryIdx++
+            applyParamsInto(edHistory[edHistoryIdx].second, edParams)
+            syncSlidersFromParams(); markCurrentEdited(); saveEdState(); scheduleInstantThenCrisp()
+            toast("Redo: ${edHistory[edHistoryIdx].first}")
+        } else {
+            toast("Sudah di langkah terbaru.")
+        }
+    }
+
+    private fun showEdHistoryPopup() {
+        val dlg = Dialog(this)
+        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg(Color.parseColor("#1E1E24"), 14f, Color.parseColor("#3E404C"), 1)
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+            minimumWidth = dp(210)
+        }
+        val urRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(12)) }
+        val bU = TextView(this).apply {
+            text = "↶"; textSize = 24f; gravity = Gravity.CENTER
+            setTextColor(if (edHistoryIdx > 0) Color.WHITE else Color.parseColor("#565864"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { dlg.dismiss(); undoEdStep() }
+        }
+        val bR = TextView(this).apply {
+            text = "↷"; textSize = 24f; gravity = Gravity.CENTER
+            setTextColor(if (edHistoryIdx in 0 until edHistory.lastIndex) Color.WHITE else Color.parseColor("#565864"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { dlg.dismiss(); redoEdStep() }
+        }
+        urRow.addView(bU); urRow.addView(bR)
+        card.addView(urRow)
+
+        fun makePopRow(icon: String, title: String, onTap: () -> Unit): LinearLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(11), dp(4), dp(11))
+            addView(TextView(this@MainActivity).apply { text = icon; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 0, dp(14), 0) })
+            addView(TextView(this@MainActivity).apply { text = title; textSize = 14.5f; setTextColor(textPri) })
+            setOnClickListener { dlg.dismiss(); onTap() }
+        }
+        card.addView(makePopRow("↺", "Reset") {
+            edParams.reset()
+            pushEdHistory("Reset Semua")
+            syncSlidersFromParams(); saveEdState(); scheduleInstantThenCrisp()
+            toast("Semua pengaturan direset.")
+        })
+        card.addView(makePopRow("🕒", "Versi / Riwayat (${edHistory.size})") {
+            if (edHistory.isEmpty()) { toast("Belum ada riwayat edit."); return@makePopRow }
+            val labels = edHistory.mapIndexed { idx, pair ->
+                val mark = if (idx == edHistoryIdx) "● " else "   "
+                "$mark${idx + 1}. ${pair.first}"
+            }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("Riwayat & Versi Edit")
+                .setItems(labels) { _, which ->
+                    edHistoryIdx = which
+                    applyParamsInto(edHistory[which].second, edParams)
+                    syncSlidersFromParams(); markCurrentEdited(); saveEdState(); scheduleInstantThenCrisp()
+                    toast("Kembali ke langkah ${which + 1}: ${edHistory[which].first}")
+                }
+                .setNegativeButton("TUTUP", null)
+                .show()
+        })
+        dlg.setContentView(card)
+        dlg.show()
+    }
+
+    private fun loadRecentPresets() {
+        edRecentPresets.clear()
+        val raw = prefs.getString("ed_recent_presets", "34,14,2,22") ?: "34,14,2,22"
+        for (tok in raw.split(",")) {
+            val v = tok.trim().toIntOrNull()
+            if (v != null && v in PresetCatalog.NAMES.indices && !edRecentPresets.contains(v)) edRecentPresets.add(v)
+        }
+        if (edRecentPresets.isEmpty()) edRecentPresets.addAll(listOf(0, 1, 2, 14))
+    }
+
+    private fun recordRecentPreset(idx: Int) {
+        edRecentPresets.remove(idx)
+        edRecentPresets.add(0, idx)
+        while (edRecentPresets.size > 6) edRecentPresets.removeAt(edRecentPresets.lastIndex)
+        prefs.edit().putString("ed_recent_presets", edRecentPresets.joinToString(",")).apply()
+        refreshRecentPresetRow()
+    }
+
+    private fun refreshRecentPresetRow() {
+        val row = edRecentRow ?: return
+        row.removeAllViews()
+        for (idx in edRecentPresets) {
+            if (idx !in PresetCatalog.NAMES.indices) continue
+            val nm = PresetCatalog.NAMES[idx]
+            val chip = TextView(this).apply {
+                text = nm; setTextColor(textPri); textSize = 11f
+                background = roundBg(Color.parseColor("#23232C"), 10f, Color.parseColor("#444654"), 1)
+                setPadding(dp(11), dp(7), dp(11), dp(7))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    PresetCatalog.applyPreset(idx, edIsJpgMode, edParams)
+                    recordRecentPreset(idx)
+                    pushEdHistory("Preset: $nm")
+                    syncSlidersFromParams(); markCurrentEdited(); scheduleInstantThenCrisp()
+                }
+            }
+            row.addView(chip)
+        }
+    }
+
     private fun openEdDetail(uri: Uri) {
         edInDetailMode = true
         edCleanMode = false
@@ -1735,6 +1958,9 @@ class MainActivity : AppCompatActivity() {
         mainNavBarView?.visibility = View.GONE
         val saved = edPhotoParams[uri]
         if (saved != null) applyParamsInto(saved, edParams) else edParams.reset()
+        edHistory.clear()
+        edHistory.add("Versi Awal" to edParams.deepCopy())
+        edHistoryIdx = 0
         syncSlidersFromParams()
         loadEditorPhoto(uri)
     }
@@ -1954,7 +2180,7 @@ class MainActivity : AppCompatActivity() {
             this.trackGradientColors = gradient
             this.value = defaultV
             onValueChanged = { v -> onChange(v); scheduleEditorPreview(false) }
-            onValueCommitted = { v -> onChange(v); scheduleEditorPreview(true) }
+            onValueCommitted = { v -> onChange(v); pushEdHistory("$label $v"); scheduleEditorPreview(true) }
         }
         edSliders[key] = sl
         return sl
@@ -2031,6 +2257,23 @@ class MainActivity : AppCompatActivity() {
             val edited = withContext(Dispatchers.Default) { PhotoEngine.applyEdits(src, snapshot) }
             edEditPreview = edited
             if (!edShowBefore) ivEdPreview?.setImageBitmap(edited)
+        }
+    }
+
+    private fun scheduleInstantThenCrisp() {
+        val fastSrc = edDragPreview ?: edOrigPreview ?: return
+        val crispSrc = edOrigPreview ?: fastSrc
+        edRenderJob?.cancel()
+        val snapshot = edParams.deepCopy()
+        edRenderJob = uiScope.launch {
+            val fast = withContext(Dispatchers.Default) { PhotoEngine.applyEdits(fastSrc, snapshot) }
+            edEditPreview = fast
+            if (!edShowBefore) ivEdPreview?.setImageBitmap(fast)
+            if (crispSrc != fastSrc) {
+                val crisp = withContext(Dispatchers.Default) { PhotoEngine.applyEdits(crispSrc, snapshot) }
+                edEditPreview = crisp
+                if (!edShowBefore) ivEdPreview?.setImageBitmap(crisp)
+            }
         }
     }
 
@@ -2210,15 +2453,51 @@ class MainActivity : AppCompatActivity() {
         col1.addView(makeLrDropdown("Kualitas", qualNames, qualIdx) { qualIdx = it })
         col1.addView(makeLrDivider())
 
-        val etWmExport = makeInput("Teks Watermark (contoh: @angleshoot.media)", InputType.TYPE_CLASS_TEXT).apply {
-            setText(edParams.watermarkText.ifBlank { prefs.getString("last_wm_text", "") ?: "" })
+        var wmLogoPath = prefs.getString("exp_wm_logo_path", "") ?: ""
+        var wmLogoScale = prefs.getInt("exp_wm_logo_scale", 22)
+        var wmLogoAlpha = prefs.getInt("exp_wm_logo_alpha", 85)
+        val wmPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             visibility = if (incWm) View.VISIBLE else View.GONE
+            setPadding(0, dp(4), 0, dp(4))
         }
+        val etWmExport = makeInput("Teks Watermark (kosongkan jika pakai logo foto)", InputType.TYPE_CLASS_TEXT).apply {
+            setText(edParams.watermarkText.ifBlank { prefs.getString("last_wm_text", "") ?: "" })
+        }
+        val tvWmFileInfo = TextView(this).apply {
+            text = if (wmLogoPath.isNotBlank() && java.io.File(wmLogoPath).exists()) "Logo foto aktif: as_media_watermark_logo.png" else "Belum ada file logo foto watermark"
+            setTextColor(if (wmLogoPath.isNotBlank() && java.io.File(wmLogoPath).exists()) emerald else textMuted)
+            textSize = 11.5f; setPadding(0, dp(4), 0, dp(6))
+        }
+        onWatermarkFilePicked = { path ->
+            wmLogoPath = path
+            tvWmFileInfo.text = "Logo foto aktif: as_media_watermark_logo.png"
+            tvWmFileInfo.setTextColor(emerald)
+        }
+        val wmFileRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(6)) }
+        wmFileRow.addView(makeBtn("PILIH FILE LOGO (PNG/JPG)", true) { pickWatermarkLogo.launch("image/*") }, LinearLayout.LayoutParams(0, dp(38), 1.6f).apply { rightMargin = dp(6) })
+        wmFileRow.addView(makeSmallBtn("HAPUS LOGO") {
+            wmLogoPath = ""
+            prefs.edit().remove("exp_wm_logo_path").apply()
+            tvWmFileInfo.text = "Belum ada file logo foto watermark"
+            tvWmFileInfo.setTextColor(textMuted)
+            toast("Logo watermark dihapus.")
+        }, LinearLayout.LayoutParams(0, dp(38), 0.9f))
+        val slWmSize = LightroomSliderView(this).apply {
+            label = "Ukuran Logo (%)"; minVal = 10; maxVal = 45; defaultVal = 22; value = wmLogoScale
+            onValueChanged = { wmLogoScale = it }
+        }
+        val slWmAlpha = LightroomSliderView(this).apply {
+            label = "Opasitas Logo (%)"; minVal = 20; maxVal = 100; defaultVal = 85; value = wmLogoAlpha
+            onValueChanged = { wmLogoAlpha = it }
+        }
+        wmPanel.addView(etWmExport); wmPanel.addView(tvWmFileInfo); wmPanel.addView(wmFileRow)
+        wmPanel.addView(slWmSize); wmPanel.addView(slWmAlpha)
         col1.addView(makeLrSwitchRow("Sertakan Watermark", incWm) { on ->
             incWm = on
-            etWmExport.visibility = if (on) View.VISIBLE else View.GONE
+            wmPanel.visibility = if (on) View.VISIBLE else View.GONE
         })
-        col1.addView(etWmExport)
+        col1.addView(wmPanel)
         col1.addView(makeLrDivider())
         col1.addView(makeLrSwitchRow("Sertakan Tepi", incBorder) { incBorder = it })
         col1.addView(makeLrDivider())
@@ -2305,6 +2584,8 @@ class MainActivity : AppCompatActivity() {
                 .putInt("exp_name", nameIdx).putString("exp_prefix", customPrefix)
                 .putInt("exp_sharp", sharpIdx).putInt("exp_cs", colorSpaceIdx)
                 .putString("last_wm_text", etWmExport.text.toString().trim())
+                .putInt("exp_wm_logo_scale", wmLogoScale)
+                .putInt("exp_wm_logo_alpha", wmLogoAlpha)
                 .apply()
             dlg.dismiss()
             saveEditedWithOptions(
@@ -2312,7 +2593,10 @@ class MainActivity : AppCompatActivity() {
                 fmtIdx = fmtIdx,
                 maxDim = dimValues[dimIdx],
                 quality = qualValues[qualIdx],
-                wmText = wmTxt,
+                wmText = if (incWm && wmLogoPath.isBlank()) wmTxt else "",
+                wmLogoPath = if (incWm) wmLogoPath else "",
+                wmLogoScale = wmLogoScale,
+                wmLogoAlpha = wmLogoAlpha,
                 addBorder = incBorder,
                 includeMeta = incMeta,
                 includeCam = incCamInfo,
@@ -2335,6 +2619,9 @@ class MainActivity : AppCompatActivity() {
         maxDim: Int,
         quality: Int,
         wmText: String,
+        wmLogoPath: String,
+        wmLogoScale: Int,
+        wmLogoAlpha: Int,
         addBorder: Boolean,
         includeMeta: Boolean,
         includeCam: Boolean,
@@ -2367,6 +2654,24 @@ class MainActivity : AppCompatActivity() {
                     pCopy.sharpness = (pCopy.sharpness + sharpBoost).coerceAtMost(100)
                     var outBmp = PhotoEngine.applyEdits(full, pCopy)
                     full.recycle()
+
+                    if (wmLogoPath.isNotBlank() && java.io.File(wmLogoPath).exists()) {
+                        try {
+                            val logo = BitmapFactory.decodeFile(wmLogoPath)
+                            if (logo != null && logo.width > 0 && logo.height > 0) {
+                                val targetW = max(48, (outBmp.width * (wmLogoScale / 100f)).roundToInt())
+                                val targetH = max(24, (logo.height * (targetW.toFloat() / logo.width)).roundToInt())
+                                val scaledLogo = Bitmap.createScaledBitmap(logo, targetW, targetH, true)
+                                val pad = max(20, (min(outBmp.width, outBmp.height) * 0.03f).roundToInt())
+                                val c = Canvas(outBmp)
+                                val pt = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG).apply {
+                                    alpha = (wmLogoAlpha * 255 / 100).coerceIn(20, 255)
+                                }
+                                c.drawBitmap(scaledLogo, (outBmp.width - targetW - pad).toFloat(), (outBmp.height - targetH - pad).toFloat(), pt)
+                                scaledLogo.recycle(); logo.recycle()
+                            }
+                        } catch (_: Exception) {}
+                    }
 
                     if (addBorder) {
                         val pad = max(24, (min(outBmp.width, outBmp.height) * 0.045f).roundToInt())

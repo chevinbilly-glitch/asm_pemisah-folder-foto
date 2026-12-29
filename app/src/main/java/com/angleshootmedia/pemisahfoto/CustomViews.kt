@@ -752,9 +752,20 @@ class LightroomSliderView(context: Context) : View(context) {
                     parent?.requestDisallowInterceptTouchEvent(false)
                     dragging = false
                     onValueCommitted?.invoke(value)
-                } else if (event.y >= 26f * d) {
-                    updateFromX(event.x)
-                    onValueCommitted?.invoke(value)
+                } else if (event.actionMasked == MotionEvent.ACTION_UP && event.y >= 26f * d) {
+                    val padX = 14f * d
+                    val span = (width - padX * 2f).coerceAtLeast(1f)
+                    val normVal = (value - minVal).toFloat() / (maxVal - minVal).coerceAtLeast(1).toFloat()
+                    val thumbX = padX + normVal * span
+                    val step = if (event.x < thumbX - 10f * d) -1 else if (event.x > thumbX + 10f * d) 1 else 0
+                    if (step != 0) {
+                        val nv = (value + step).coerceIn(minVal, maxVal)
+                        if (nv != value) {
+                            value = nv
+                            onValueChanged?.invoke(nv)
+                            onValueCommitted?.invoke(nv)
+                        }
+                    }
                 }
                 return true
             }
