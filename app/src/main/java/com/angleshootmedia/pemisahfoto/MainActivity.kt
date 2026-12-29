@@ -42,6 +42,7 @@ import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -120,6 +121,20 @@ class MainActivity : AppCompatActivity() {
     private val gridUris = mutableListOf<Uri>()
     private var igGridLayout: GridLayout? = null
     private var igSelectedIdx = -1
+    private var igStudioMode = 1 // 0=Potong Grid, 1=Kolase 2-10, 2=Feed IG
+    private var igSplitPresetIdx = 2 // 0=3x1,1=3x2,2=3x3,3=3x4,4=Car2,5=Car3,6=Car4
+    private var ivIgSplitPreview: ImageView? = null
+    private var igCollageCount = 2 // 2..10
+    private var igCollageTplIdx = 0
+    private var igCollageRatioIdx = 1 // 0=1:1, 1=4:5, 2=9:16, 3=3:4
+    private var igCollageSpacing = 12
+    private var igCollageRadius = 14
+    private var igCollageBgColor = Color.parseColor("#FFFFFF")
+    private var ivIgCollagePreview: ImageView? = null
+    private var igCollageTplRow: LinearLayout? = null
+    private var igCollageStripRow: LinearLayout? = null
+    private var tvIgCollageHint: TextView? = null
+    private var igSwapSlot = -1
 
     // --- 04 EDITOR (LIGHTROOM MOBILE STYLE) STATE ---
     private val edLibrary = mutableListOf<Uri>()
@@ -140,6 +155,12 @@ class MainActivity : AppCompatActivity() {
     private var edEditSub = 1     // 0=Otomatis, 1=Cahaya, 2=Warna, 3=Efek, 4=Detail
     private var edGalleryWrap: View? = null
     private var edDetailWrap: View? = null
+    private var edMultiSelectMode = false
+    private val edSelectedSet = linkedSetOf<Uri>()
+    private var edMultiBar: LinearLayout? = null
+    private var tvEdMultiCount: TextView? = null
+    private var fabEdImportRef: View? = null
+    private var lastBackPressMs: Long = 0L
     private var edTopBarRef: View? = null
     private var edBottomChromeRef: View? = null
     private var edSubBarWrap: View? = null
@@ -379,6 +400,33 @@ class MainActivity : AppCompatActivity() {
 
         val openTab = intent?.getIntExtra("open_tab", 0) ?: 0
         switchTab(openTab)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (edInDetailMode && edCleanMode) {
+                    toggleEdCleanMode()
+                    return
+                }
+                if (edInDetailMode && edActiveMain >= 0) {
+                    toggleMainEdTool(edActiveMain)
+                    return
+                }
+                if (edInDetailMode) {
+                    closeEdDetail()
+                    return
+                }
+                if (edMultiSelectMode) {
+                    exitEdMultiSelect()
+                    return
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressMs < 2000L) {
+                    finish()
+                } else {
+                    lastBackPressMs = now
+                    toast("Tekan kembali sekali lagi untuk keluar")
+                }
+            }
+        })
     }
 
     private fun switchTab(idx: Int) {
@@ -799,29 +847,408 @@ class MainActivity : AppCompatActivity() {
         startActivity(Intent.createChooser(intent, "Bagikan / Simpan CSV Jadwal"))
     }
 
-    // ==================== 03 STUDIO GRID IG ====================
-    private fun buildIgGridPage(): View {
-        val sv = ScrollView(this).apply { setBackgroundColor(bgDark) }
+    // ==================== 03 STUDIO GRID IG (POTONG GRID + KOLASE 2–10 + FEED IG) ====================
+    private fun buildGridIgPage(): View {
+        val sv = ScrollView(this)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(16))
+            setPadding(dp(12), dp(10), dp(12), dp(22))
         }
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(makeBtn("+ TAMBAH FOTO", true) { pickIgPhotos.launch("image/*") }, LinearLayout.LayoutParams(0, dp(42), 2f).apply { rightMargin = dp(4) })
-        row.addView(makeBtn("BERSIHKAN", false) { gridUris.clear(); igSelectedIdx = -1; refreshIgGrid() }, LinearLayout.LayoutParams(0, dp(42), 1f))
-        col.addView(row)
-        col.addView(makeInfoLine("Ketuk 2 foto untuk menukar posisi urutan feed IG."))
 
+        // Top mode selector strip: POTONG GRID | KOLASE 2–10 | FEED IG
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        val modeBtns = Array<TextView?>(3) { null }
+        val wrapSplit = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val wrapCollage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.VISIBLE }
+        val wrapFeed = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+
+        fun setIgMode(m: Int) {
+            igStudioMode = m
+            wrapSplit.visibility = if (m == 0) View.VISIBLE else View.GONE
+            wrapCollage.visibility = if (m == 1) View.VISIBLE else View.GONE
+            wrapFeed.visibility = if (m == 2) View.VISIBLE else View.GONE
+            for (i in 0..2) {
+                val active = (i == m)
+                modeBtns[i]?.setTextColor(if (active) Color.parseColor("#101014") else textPri)
+                modeBtns[i]?.background = roundBg(if (active) gold else Color.parseColor("#1B1C26"), 10f, if (active) gold else Color.parseColor("#343644"), 1)
+            }
+            refreshIgGrid()
+        }
+        val mTitles = arrayOf("POTONG GRID", "KOLASE 2–10", "FEED IG")
+        for (i in 0..2) {
+            val idx = i
+            val b = TextView(this).apply {
+                text = mTitles[i]; textSize = 11f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                setPadding(dp(6), dp(9), dp(6), dp(9))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (i < 2) rightMargin = dp(5) }
+                setOnClickListener { setIgMode(idx) }
+            }
+            modeBtns[i] = b; modeRow.addView(b)
+        }
+        col.addView(modeRow)
+
+        // Common photo import bar
+        val topAct = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(8)) }
+        topAct.addView(makeBtn("+ TAMBAH FOTO", true) { pickIgPhotos.launch("image/*") }, LinearLayout.LayoutParams(0, dp(38), 1.8f).apply { rightMargin = dp(5) })
+        topAct.addView(makeSmallBtn("BERSIHKAN") { gridUris.clear(); igSelectedIdx = -1; igSwapSlot = -1; refreshIgGrid() }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        col.addView(topAct)
+
+        // ---------- MODE 0: POTONG GRID (1 FOTO -> 3x1, 3x2, 3x3, 3x4, CAROUSEL 2/3/4) ----------
+        val splitSpecs = arrayOf(
+            Triple("3×1 Banner (3)", 3, 1),
+            Triple("3×2 Feed (6)", 3, 2),
+            Triple("3×3 Full Grid (9)", 3, 3),
+            Triple("3×4 Tall (12)", 3, 4),
+            Triple("Carousel 2 Slide 4:5", 2, 1),
+            Triple("Carousel 3 Slide 4:5", 3, 1),
+            Triple("Carousel 4 Slide 4:5", 4, 1)
+        )
+        val spSplitScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(0, 0, 0, dp(8)) }
+        val spSplitRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val splitChipBtns = Array<TextView?>(splitSpecs.size) { null }
+        fun styleSplitChips() {
+            for (i in splitSpecs.indices) {
+                val a = (i == igSplitPresetIdx)
+                splitChipBtns[i]?.setTextColor(if (a) Color.parseColor("#101014") else textPri)
+                splitChipBtns[i]?.background = roundBg(if (a) gold else Color.parseColor("#1B1C26"), 14f, if (a) gold else Color.parseColor("#353746"), 1)
+            }
+        }
+        for (i in splitSpecs.indices) {
+            val idx = i
+            val ch = TextView(this).apply {
+                text = splitSpecs[i].first; textSize = 11f; typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) }
+                setOnClickListener { igSplitPresetIdx = idx; styleSplitChips(); renderIgSplitPreview() }
+            }
+            splitChipBtns[i] = ch; spSplitRow.addView(ch)
+        }
+        styleSplitChips()
+        spSplitScroll.addView(spSplitRow)
+        wrapSplit.addView(spSplitScroll)
+
+        ivIgSplitPreview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.parseColor("#111118"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(310)).apply { bottomMargin = dp(8) }
+        }
+        wrapSplit.addView(ivIgSplitPreview)
+        wrapSplit.addView(makeInfoLine("Menggunakan foto pertama di daftar. Garis emas menunjukkan batas potongan."))
+        wrapSplit.addView(makeBtn("SIMPAN SEMUA POTONGAN KE GALERI", true) { saveIgSplitTiles() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(4) })
+        col.addView(wrapSplit)
+
+        // ---------- MODE 1: KOLASE IG HITS (2–10 FOTO TERKATEGORI) ----------
+        val catScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(0, 0, 0, dp(6)) }
+        val catRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val catBtns = Array<TextView?>(9) { null } // 2..10
+        fun styleCatBtns() {
+            for (i in 0..8) {
+                val cnt = i + 2
+                val a = (cnt == igCollageCount)
+                catBtns[i]?.setTextColor(if (a) Color.WHITE else textMuted)
+                catBtns[i]?.background = roundBg(if (a) Color.parseColor("#1A73E8") else Color.parseColor("#181922"), 16f, if (a) Color.parseColor("#1A73E8") else Color.parseColor("#343644"), 1)
+            }
+        }
+        for (i in 0..8) {
+            val cnt = i + 2
+            val ch = TextView(this).apply {
+                text = "$cnt Foto"; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(13), dp(7), dp(13), dp(7))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    igCollageCount = cnt
+                    igCollageTplIdx = 0
+                    styleCatBtns()
+                    rebuildCollageTemplateStrip()
+                    renderIgCollagePreview()
+                }
+            }
+            catBtns[i] = ch; catRow.addView(ch)
+        }
+        styleCatBtns()
+        catScroll.addView(catRow)
+        wrapCollage.addView(catScroll)
+
+        // Template wireframe scroller for selected category (2..10)
+        val tplScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(0, 0, 0, dp(8)) }
+        igCollageTplRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tplScroll.addView(igCollageTplRow)
+        wrapCollage.addView(tplScroll)
+
+        // Live collage preview canvas
+        ivIgCollagePreview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.parseColor("#111118"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320)).apply { bottomMargin = dp(6) }
+        }
+        wrapCollage.addView(ivIgCollagePreview)
+
+        tvIgCollageHint = makeInfoLine("Pilih kategori 2–10 foto & layout di atas. Ketuk 2 foto di strip bawah untuk tukar posisi.")
+        wrapCollage.addView(tvIgCollageHint)
+
+        // Interactive photo strip for swapping order inside collage
+        val stripScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(0, dp(2), 0, dp(8)) }
+        igCollageStripRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        stripScroll.addView(igCollageStripRow)
+        wrapCollage.addView(stripScroll)
+
+        // Ratio pills: 1:1 | 4:5 IG | 9:16 Story | 3:4
+        val ratioRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(6)) }
+        val rNames = arrayOf("1:1 Feed", "4:5 IG Hits", "9:16 Story", "3:4")
+        val rBtns = Array<TextView?>(4) { null }
+        fun styleRatioBtns() {
+            for (i in 0..3) {
+                val a = (i == igCollageRatioIdx)
+                rBtns[i]?.setTextColor(if (a) Color.parseColor("#101014") else textPri)
+                rBtns[i]?.background = roundBg(if (a) gold else Color.parseColor("#1B1C26"), 8f, if (a) gold else Color.parseColor("#353746"), 1)
+            }
+        }
+        for (i in 0..3) {
+            val idx = i
+            val rb = TextView(this).apply {
+                text = rNames[i]; textSize = 11f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                setPadding(dp(6), dp(7), dp(6), dp(7))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (i < 3) rightMargin = dp(4) }
+                setOnClickListener { igCollageRatioIdx = idx; styleRatioBtns(); renderIgCollagePreview() }
+            }
+            rBtns[i] = rb; ratioRow.addView(rb)
+        }
+        styleRatioBtns()
+        wrapCollage.addView(ratioRow)
+
+        // Background color swatches
+        val bgRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(2), 0, dp(6)) }
+        bgRow.addView(TextView(this).apply { text = "Latar:  "; setTextColor(textMuted); textSize = 11.5f })
+        val bgColors = intArrayOf(Color.WHITE, Color.parseColor("#0E0E12"), Color.parseColor("#F5EFE6"), Color.parseColor("#22242C"), gold)
+        for (colInt in bgColors) {
+            val sw = View(this).apply {
+                background = roundBg(colInt, 14f, Color.parseColor("#6B7082"), 1)
+                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { rightMargin = dp(8) }
+                setOnClickListener { igCollageBgColor = colInt; renderIgCollagePreview() }
+            }
+            bgRow.addView(sw)
+        }
+        wrapCollage.addView(bgRow)
+
+        // Spacing & Corner Radius sliders
+        wrapCollage.addView(LightroomSliderView(this).apply {
+            label = "Jarak / Border"; minVal = 0; maxVal = 36; defaultVal = 12; value = igCollageSpacing
+            onValueChanged = { igCollageSpacing = it }
+            onValueCommitted = { igCollageSpacing = it; renderIgCollagePreview() }
+        })
+        wrapCollage.addView(LightroomSliderView(this).apply {
+            label = "Sudut Lengkung"; minVal = 0; maxVal = 40; defaultVal = 14; value = igCollageRadius
+            onValueChanged = { igCollageRadius = it }
+            onValueCommitted = { igCollageRadius = it; renderIgCollagePreview() }
+        })
+
+        wrapCollage.addView(makeBtn("SIMPAN KOLASE HD KE GALERI", true) { saveIgCollageHd() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(6) })
+        col.addView(wrapCollage)
+
+        // ---------- MODE 2: URUTAN FEED IG ----------
+        wrapFeed.addView(makeInfoLine("Ketuk 2 foto untuk menukar posisi urutan feed IG."))
         igGridLayout = GridLayout(this).apply {
             columnCount = 3
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        col.addView(igGridLayout)
+        wrapFeed.addView(igGridLayout)
+        col.addView(wrapFeed)
+
+        setIgMode(1)
+        rebuildCollageTemplateStrip()
         sv.addView(col)
         return sv
     }
 
+    private fun igSplitSpecAt(idx: Int): Triple<Int, Int, Float> = when (idx) {
+        0 -> Triple(3, 1, 1f)
+        1 -> Triple(3, 2, 1f)
+        2 -> Triple(3, 3, 1f)
+        3 -> Triple(3, 4, 1f)
+        4 -> Triple(2, 1, 0.8f)
+        5 -> Triple(3, 1, 0.8f)
+        else -> Triple(4, 1, 0.8f)
+    }
+
+    private fun renderIgSplitPreview() {
+        val iv = ivIgSplitPreview ?: return
+        val uri = gridUris.firstOrNull()
+        if (uri == null) { iv.setImageBitmap(null); return }
+        val (cols, rows, aspect) = igSplitSpecAt(igSplitPresetIdx)
+        uiScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                val src = decodeScaled(uri, 1080) ?: return@withContext null
+                val prev = CollageEngine.renderGridCutPreview(src, cols, rows, aspect)
+                src.recycle()
+                prev
+            }
+            if (bmp != null) iv.setImageBitmap(bmp)
+        }
+    }
+
+    private fun saveIgSplitTiles() {
+        val uri = gridUris.firstOrNull() ?: run { toast("Tambahkan minimal 1 foto dulu."); return }
+        val (cols, rows, aspect) = igSplitSpecAt(igSplitPresetIdx)
+        toast("Memotong grid ${cols}×${rows} (${cols * rows} bagian)...")
+        uiScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                val src = decodeScaled(uri, 3200) ?: return@withContext 0
+                val tiles = CollageEngine.splitGridTiles(src, cols, rows, aspect)
+                src.recycle()
+                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                var cnt = 0
+                for ((i, t) in tiles.withIndex()) {
+                    try {
+                        val cv = ContentValues().apply {
+                            put(MediaStore.Images.Media.DISPLAY_NAME, "AS_Grid_${ts}_${String.format("%02d", i + 1)}.jpg")
+                            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/AS_Media/Grid")
+                            }
+                        }
+                        val outU = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+                        if (outU != null) {
+                            contentResolver.openOutputStream(outU)?.use { t.compress(Bitmap.CompressFormat.JPEG, 96, it) }
+                            cnt++
+                        }
+                    } catch (_: Exception) {}
+                    t.recycle()
+                }
+                cnt
+            }
+            toast("$saved potongan grid tersimpan di Pictures/AS_Media/Grid!")
+        }
+    }
+
+    private fun rebuildCollageTemplateStrip() {
+        val row = igCollageTplRow ?: return
+        row.removeAllViews()
+        val list = CollageEngine.templatesForCount(igCollageCount)
+        if (igCollageTplIdx !in list.indices) igCollageTplIdx = 0
+        for ((i, tpl) in list.withIndex()) {
+            val idx = i
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(3), dp(2), dp(3), dp(2))
+                layoutParams = LinearLayout.LayoutParams(dp(74), ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    igCollageTplIdx = idx
+                    rebuildCollageTemplateStrip()
+                    renderIgCollagePreview()
+                }
+            }
+            box.addView(CollageThumbView(this, tpl.slots, i == igCollageTplIdx).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(58), dp(58))
+            })
+            box.addView(TextView(this).apply {
+                text = tpl.name; textSize = 9f; gravity = Gravity.CENTER; maxLines = 2
+                setTextColor(if (i == igCollageTplIdx) gold else textMuted)
+                setPadding(0, dp(3), 0, 0)
+            })
+            row.addView(box)
+        }
+    }
+
+    private fun igCollageDimensions(baseLong: Int): Pair<Int, Int> = when (igCollageRatioIdx) {
+        0 -> baseLong to baseLong
+        1 -> (baseLong * 4 / 5) to baseLong
+        2 -> (baseLong * 9 / 16) to baseLong
+        else -> (baseLong * 3 / 4) to baseLong
+    }
+
+    private fun renderIgCollagePreview() {
+        val iv = ivIgCollagePreview ?: return
+        val templates = CollageEngine.templatesForCount(igCollageCount)
+        val tpl = templates[igCollageTplIdx.coerceIn(0, templates.lastIndex)]
+        val (outW, outH) = igCollageDimensions(900)
+        val uris = gridUris.take(igCollageCount)
+        tvIgCollageHint?.text = "Kolase ${igCollageCount} Foto (${tpl.name}) • ${uris.size}/${igCollageCount} foto terisi"
+
+        // Refresh interactive photo swap strip
+        val strip = igCollageStripRow
+        if (strip != null) {
+            strip.removeAllViews()
+            for (i in gridUris.indices) {
+                val idx = i
+                val thumbIv = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setImageURI(gridUris[i])
+                    setBackgroundColor(if (idx == igSwapSlot) gold else Color.parseColor("#2A2C36"))
+                    setPadding(dp(2), dp(2), dp(2), dp(2))
+                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(5) }
+                    setOnClickListener {
+                        if (igSwapSlot == -1) {
+                            igSwapSlot = idx
+                        } else if (igSwapSlot == idx) {
+                            igSwapSlot = -1
+                        } else {
+                            val tmp = gridUris[igSwapSlot]; gridUris[igSwapSlot] = gridUris[idx]; gridUris[idx] = tmp
+                            igSwapSlot = -1
+                        }
+                        renderIgCollagePreview()
+                    }
+                }
+                strip.addView(thumbIv)
+            }
+        }
+
+        val sp = igCollageSpacing
+        val rad = igCollageRadius.toFloat()
+        val bg = igCollageBgColor
+        uiScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                val bmps = uris.mapNotNull { decodeScaled(it, 600) }
+                val res = CollageEngine.renderCollage(bmps, tpl, outW, outH, sp, rad, bg)
+                bmps.forEach { it.recycle() }
+                res
+            }
+            iv.setImageBitmap(bmp)
+        }
+    }
+
+    private fun saveIgCollageHd() {
+        if (gridUris.isEmpty()) { toast("Tambahkan foto dulu untuk membuat kolase."); return }
+        val templates = CollageEngine.templatesForCount(igCollageCount)
+        val tpl = templates[igCollageTplIdx.coerceIn(0, templates.lastIndex)]
+        val (outW, outH) = igCollageDimensions(2160)
+        val uris = gridUris.take(igCollageCount)
+        val sp = igCollageSpacing * 2
+        val rad = igCollageRadius * 2f
+        val bg = igCollageBgColor
+        toast("Menyimpan Kolase HD (${tpl.name})...")
+        uiScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    val bmps = uris.mapNotNull { decodeScaled(it, 1400) }
+                    val res = CollageEngine.renderCollage(bmps, tpl, outW, outH, sp, rad, bg)
+                    bmps.forEach { it.recycle() }
+                    val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                    val cv = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, "AS_Collage_${igCollageCount}F_$ts.jpg")
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/AS_Media")
+                        }
+                    }
+                    val outU = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+                    if (outU != null) {
+                        contentResolver.openOutputStream(outU)?.use { res.compress(Bitmap.CompressFormat.JPEG, 96, it) }
+                    }
+                    res.recycle()
+                    outU != null
+                } catch (_: Exception) { false }
+            }
+            toast(if (ok) "Kolase HD tersimpan di Pictures/AS_Media!" else "Gagal menyimpan kolase.")
+        }
+    }
+
     private fun refreshIgGrid() {
+        if (igStudioMode == 0) renderIgSplitPreview()
+        else if (igStudioMode == 1) renderIgCollagePreview()
+
         val grid = igGridLayout ?: return
         grid.removeAllViews()
         val cellSize = (resources.displayMetrics.widthPixels - dp(36)) / 3
@@ -942,7 +1369,73 @@ class MainActivity : AppCompatActivity() {
             }
             setOnClickListener { pickEditorPhoto.launch("image/*") }
         }
+        fabEdImportRef = fabImport
         galRoot.addView(fabImport)
+
+        // Floating Multi-Select Action Bar (Simpan / Tempel Setelan / Kirim ke Grid IG 03)
+        edMultiBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = roundBg(Color.parseColor("#16161F"), 16f, Color.parseColor("#3B3D4C"), 1)
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM
+                setMargins(dp(10), 0, dp(10), dp(10))
+            }
+        }
+        val mTopRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(2), 0, dp(2), dp(6)) }
+        tvEdMultiCount = TextView(this).apply {
+            text = "0 dipilih"; setTextColor(Color.WHITE); textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        mTopRow.addView(tvEdMultiCount)
+        mTopRow.addView(TextView(this).apply {
+            text = "Pilih Semua"; setTextColor(gold); textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD; setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener {
+                val all = activeEdGalleryList()
+                if (edSelectedSet.size == all.size) edSelectedSet.clear() else edSelectedSet.addAll(all)
+                if (edSelectedSet.isEmpty()) exitEdMultiSelect() else refreshEdGallery()
+            }
+        })
+        mTopRow.addView(TextView(this).apply {
+            text = "Batal"; setTextColor(textMuted); textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD; setPadding(dp(8), dp(4), dp(4), dp(4))
+            setOnClickListener { exitEdMultiSelect() }
+        })
+        edMultiBar!!.addView(mTopRow)
+
+        val mActRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        mActRow.addView(makeBtn("SIMPAN", true) {
+            val targets = edSelectedSet.toList()
+            if (targets.isEmpty()) { toast("Tandai minimal 1 foto."); return@makeBtn }
+            showLightroomExportDialog(targets)
+        }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(5) })
+        mActRow.addView(makeSmallBtn("TEMPEL SETELAN") {
+            val targets = edSelectedSet.toList()
+            if (targets.isEmpty()) { toast("Tandai minimal 1 foto."); return@makeSmallBtn }
+            val srcP = edCopiedSettings ?: edParams
+            for (u in targets) {
+                edPhotoParams[u] = srcP.deepCopy()
+                edEditedSet.add(u)
+            }
+            saveEdState()
+            exitEdMultiSelect()
+            toast("Pengaturan ditempel ke ${targets.size} foto terpilih!")
+        }, LinearLayout.LayoutParams(0, dp(38), 1.2f).apply { rightMargin = dp(5) })
+        mActRow.addView(makeSmallBtn("GRID IG 03") {
+            val targets = edSelectedSet.toList()
+            if (targets.isEmpty()) { toast("Tandai minimal 1 foto."); return@makeSmallBtn }
+            for (u in targets.reversed()) {
+                if (!gridUris.contains(u)) {
+                    gridUris.add(0, u)
+                }
+            }
+            refreshIgGrid()
+            exitEdMultiSelect()
+            switchTab(2)
+            toast("${targets.size} foto dikirim ke 03 GRID IG!")
+        }, LinearLayout.LayoutParams(0, dp(38), 1.05f))
+        edMultiBar!!.addView(mActRow)
+        galRoot.addView(edMultiBar)
 
         // ---------- VIEW B: FULLSCREEN LIGHTROOM EDITOR ----------
         val detRoot = LinearLayout(this).apply {
@@ -1027,6 +1520,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             onSingleTap = { toggleEdCleanMode() }
+            onSwipeHorizontal = { dir -> navigateEdPhoto(dir) }
         }
         edSideWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2565,22 +3059,52 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun activeEdGalleryList(): List<Uri> = when (edAlbumFilter) {
+        1 -> edLibrary.filter { !edDeletedSet.contains(it) && edEditedSet.contains(it) }
+        2 -> edLibrary.filter { !edDeletedSet.contains(it) && !edEditedSet.contains(it) }
+        3 -> edLibrary.filter { edDeletedSet.contains(it) }
+        4 -> edLibrary.filter { !edDeletedSet.contains(it) && (edBlurScores[it] ?: 999.0) < 35.0 }
+        5 -> edLibrary.filter { !edDeletedSet.contains(it) && (edBlurScores[it] ?: 999.0) in 35.0..74.99 }
+        6 -> edLibrary.filter { !edDeletedSet.contains(it) && (edBlurScores[it] ?: 999.0) in 75.0..129.99 }
+        else -> edLibrary.filter { !edDeletedSet.contains(it) }
+    }
+
+    private fun exitEdMultiSelect() {
+        edMultiSelectMode = false
+        edSelectedSet.clear()
+        edMultiBar?.visibility = View.GONE
+        fabEdImportRef?.visibility = View.VISIBLE
+        refreshEdGallery()
+    }
+
+    private fun navigateEdPhoto(delta: Int) {
+        val cur = edUri ?: return
+        val list = activeEdGalleryList()
+        val idx = list.indexOf(cur)
+        if (idx < 0) return
+        val nextIdx = idx + delta
+        if (nextIdx !in list.indices) {
+            toast(if (delta > 0) "Sudah di foto terakhir" else "Sudah di foto pertama")
+            return
+        }
+        if (edEditedSet.contains(cur)) edPhotoParams[cur] = edParams.deepCopy()
+        saveEdState()
+        openEdDetail(list[nextIdx])
+        toast("Foto ${nextIdx + 1} / ${list.size}")
+    }
+
     private fun refreshEdGallery() {
         val grid = edGridLayout ?: return
         grid.removeAllViews()
         val albumNames = arrayOf("Semua foto  ▾", "Editan Anda  ▾", "Tidak diedit  ▾", "Dihapus  ▾", "Sangat Blur  ▾", "Standar  ▾", "Ketat  ▾")
         tvEdAlbumBtn?.text = albumNames[edAlbumFilter]
 
-        val list = when (edAlbumFilter) {
-            1 -> edLibrary.filter { !edDeletedSet.contains(it) && edEditedSet.contains(it) }
-            2 -> edLibrary.filter { !edDeletedSet.contains(it) && !edEditedSet.contains(it) }
-            3 -> edLibrary.filter { edDeletedSet.contains(it) }
-            4 -> edLibrary.filter { !edDeletedSet.contains(it) && (edBlurScores[it] ?: 999.0) < 35.0 }
-            5 -> edLibrary.filter { !edDeletedSet.contains(it) && (edBlurScores[it] ?: 999.0) in 35.0..74.99 }
-            6 -> edLibrary.filter { !edDeletedSet.contains(it) && (edBlurScores[it] ?: 999.0) in 75.0..129.99 }
-            else -> edLibrary.filter { !edDeletedSet.contains(it) }
-        }
+        val list = activeEdGalleryList()
         tvEdAlbumCount?.text = "${list.size} foto"
+
+        edMultiBar?.visibility = if (edMultiSelectMode && edSelectedSet.isNotEmpty()) View.VISIBLE else View.GONE
+        fabEdImportRef?.visibility = if (edMultiSelectMode && edSelectedSet.isNotEmpty()) View.GONE else View.VISIBLE
+        tvEdMultiCount?.text = "${edSelectedSet.size} foto dipilih"
 
         if (list.isEmpty()) {
             val emptyTv = TextView(this).apply {
@@ -2598,13 +3122,28 @@ class MainActivity : AppCompatActivity() {
 
         val cell = (resources.displayMetrics.widthPixels - dp(14)) / 3
         for (u in list) {
+            val isSel = edSelectedSet.contains(u)
             val wrap = FrameLayout(this).apply {
                 layoutParams = GridLayout.LayoutParams().apply {
                     width = cell; height = cell
                     setMargins(dp(1), dp(1), dp(1), dp(1))
                 }
-                setBackgroundColor(Color.parseColor("#181820"))
-                setOnClickListener { openEdDetail(u) }
+                setBackgroundColor(if (isSel) Color.parseColor("#1A73E8") else Color.parseColor("#181820"))
+                if (isSel) setPadding(dp(3), dp(3), dp(3), dp(3)) else setPadding(0, 0, 0, 0)
+                setOnClickListener {
+                    if (edMultiSelectMode) {
+                        if (edSelectedSet.contains(u)) edSelectedSet.remove(u) else edSelectedSet.add(u)
+                        if (edSelectedSet.isEmpty()) exitEdMultiSelect() else refreshEdGallery()
+                    } else {
+                        openEdDetail(u)
+                    }
+                }
+                setOnLongClickListener {
+                    edMultiSelectMode = true
+                    if (edSelectedSet.contains(u)) edSelectedSet.remove(u) else edSelectedSet.add(u)
+                    if (edSelectedSet.isEmpty()) exitEdMultiSelect() else refreshEdGallery()
+                    true
+                }
             }
             val iv = ImageView(this).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
@@ -2618,6 +3157,20 @@ class MainActivity : AppCompatActivity() {
                     layoutParams = FrameLayout.LayoutParams(dp(18), dp(18)).apply { gravity = Gravity.BOTTOM or Gravity.END; setMargins(0, 0, dp(5), dp(5)) }
                 }
                 wrap.addView(badge)
+            }
+            if (edMultiSelectMode) {
+                val chk = TextView(this).apply {
+                    text = if (isSel) "✓" else ""
+                    setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                    background = roundBg(
+                        if (isSel) Color.parseColor("#1A73E8") else Color.argb(140, 18, 18, 24),
+                        12f,
+                        Color.WHITE,
+                        1
+                    )
+                    layoutParams = FrameLayout.LayoutParams(dp(22), dp(22)).apply { gravity = Gravity.TOP or Gravity.END; setMargins(0, dp(5), dp(5), 0) }
+                }
+                wrap.addView(chk)
             }
             grid.addView(wrap)
             uiScope.launch {
@@ -2775,12 +3328,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun formatFileSizeReadable(bytes: Long): String {
+        if (bytes <= 0L) return "-"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(Locale("id", "ID"), "%.1f KB", kb)
+        val mb = kb / 1024.0
+        return String.format(Locale("id", "ID"), "%.2f MB", mb)
+    }
+
+    private fun getUriFileSize(uri: Uri): Long {
+        if (uri.scheme == "file") {
+            val f = uri.path?.let { java.io.File(it) }
+            if (f != null && f.exists()) return f.length()
+        }
+        return try {
+            contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        } catch (_: Exception) { -1L }
+    }
+
     private fun showEditorExifDialog() {
         val uri = edUri ?: run { toast("Pilih foto dulu."); return }
+        val fileBytes = getUriFileSize(uri)
+        val sizeStr = formatFileSizeReadable(fileBytes)
         val info = try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             contentResolver.openInputStream(uri)?.use { stream ->
                 val ex = ExifInterface(stream)
+                val wPx = ex.getAttribute(ExifInterface.TAG_IMAGE_WIDTH)?.takeIf { it != "0" } ?: if (bounds.outWidth > 0) "${bounds.outWidth}" else "-"
+                val hPx = ex.getAttribute(ExifInterface.TAG_IMAGE_LENGTH)?.takeIf { it != "0" } ?: if (bounds.outHeight > 0) "${bounds.outHeight}" else "-"
                 buildString {
+                    appendLine("Ukuran File: $sizeStr")
+                    appendLine("Resolusi: $wPx x $hPx px")
                     appendLine("Kamera: ${ex.getAttribute(ExifInterface.TAG_MODEL) ?: "-"}")
                     appendLine("Lensa: ${ex.getAttribute(ExifInterface.TAG_LENS_MODEL) ?: "-"}")
                     appendLine("Shutter: ${ex.getAttribute(ExifInterface.TAG_EXPOSURE_TIME) ?: "-"} s")
@@ -2788,15 +3367,16 @@ class MainActivity : AppCompatActivity() {
                     appendLine("ISO: ${ex.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY) ?: "-"}")
                     appendLine("Focal Length: ${ex.getAttribute(ExifInterface.TAG_FOCAL_LENGTH) ?: "-"}")
                     appendLine("Tanggal: ${ex.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL) ?: "-"}")
-                    appendLine("Resolusi: ${ex.getAttribute(ExifInterface.TAG_IMAGE_WIDTH) ?: "-"} x ${ex.getAttribute(ExifInterface.TAG_IMAGE_LENGTH) ?: "-"}")
                 }
-            } ?: "Tidak ada data EXIF."
-        } catch (e: Exception) { "Gagal membaca EXIF: ${e.message}" }
+            } ?: "Ukuran File: $sizeStr\nTidak ada data EXIF."
+        } catch (e: Exception) { "Ukuran File: $sizeStr\nGagal membaca EXIF: ${e.message}" }
         AlertDialog.Builder(this).setTitle("Info & Detail EXIF").setMessage(info).setPositiveButton("TUTUP", null).show()
     }
 
-    private fun showLightroomExportDialog() {
-        val uri = edUri ?: run { toast("Pilih foto dulu."); return }
+    private fun showLightroomExportDialog(batchUris: List<Uri>? = null) {
+        val targets = if (!batchUris.isNullOrEmpty()) batchUris else listOfNotNull(edUri)
+        if (targets.isEmpty()) { toast("Pilih foto dulu."); return }
+        val uri = targets[0]
         val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val bgModal = Color.parseColor("#141418")
         val lineCol = Color.parseColor("#2A2A32")
@@ -2951,51 +3531,161 @@ class MainActivity : AppCompatActivity() {
         col1.addView(makeLrDropdown("Kualitas", qualNames, qualIdx) { qualIdx = it })
         col1.addView(makeLrDivider())
 
+        var wmIsGraphic = prefs.getBoolean("exp_wm_is_graphic", false)
         var wmLogoPath = prefs.getString("exp_wm_logo_path", "") ?: ""
-        var wmLogoScale = prefs.getInt("exp_wm_logo_scale", 22)
-        var wmLogoAlpha = prefs.getInt("exp_wm_logo_alpha", 85)
-        val wmPanel = LinearLayout(this).apply {
+        var wmLogoScale = prefs.getInt("exp_wm_logo_scale", 15)
+        var wmLogoAlpha = prefs.getInt("exp_wm_logo_alpha", 80)
+        var wmAnchor = prefs.getInt("exp_wm_anchor", 7) // 7 = bottom-center
+        var wmOffH = prefs.getInt("exp_wm_off_h", 3)
+        var wmOffV = prefs.getInt("exp_wm_off_v", 3)
+        var wmRot = prefs.getInt("exp_wm_rot", 0)
+        val etWmExport = makeInput("Teks Watermark (mis. © Angle Shoot Media)", InputType.TYPE_CLASS_TEXT).apply {
+            setText(edParams.watermarkText.ifBlank { prefs.getString("last_wm_text", "© Angle Shoot Media") ?: "© Angle Shoot Media" })
+        }
+
+        val pageWm = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        val tvWmCustomizeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             visibility = if (incWm) View.VISIBLE else View.GONE
-            setPadding(0, dp(4), 0, dp(4))
+            setPadding(dp(12), dp(8), 0, dp(8))
+            setOnClickListener {
+                pageMain.visibility = View.GONE
+                pageWm.visibility = View.VISIBLE
+            }
         }
-        val etWmExport = makeInput("Teks Watermark (kosongkan jika pakai logo foto)", InputType.TYPE_CLASS_TEXT).apply {
-            setText(edParams.watermarkText.ifBlank { prefs.getString("last_wm_text", "") ?: "" })
+        tvWmCustomizeRow.addView(TextView(this).apply {
+            text = "Sesuaikan Watermark"; setTextColor(Color.parseColor("#3B82F6")); textSize = 13.5f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        tvWmCustomizeRow.addView(TextView(this).apply { text = "›"; setTextColor(Color.parseColor("#3B82F6")); textSize = 20f })
+
+        col1.addView(makeLrSwitchRow("Sertakan Watermark", incWm) { on ->
+            incWm = on
+            tvWmCustomizeRow.visibility = if (on) View.VISIBLE else View.GONE
+        })
+        col1.addView(tvWmCustomizeRow)
+
+        // ---------- PAGE 3: Sesuaikan Watermark (Exact Lightroom 104647) ----------
+        val topWm = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#1C1C22"))
+            setPadding(dp(12), dp(14), dp(12), dp(14))
         }
-        val tvWmFileInfo = TextView(this).apply {
-            text = if (wmLogoPath.isNotBlank() && java.io.File(wmLogoPath).exists()) "Logo foto aktif: as_media_watermark_logo.png" else "Belum ada file logo foto watermark"
-            setTextColor(if (wmLogoPath.isNotBlank() && java.io.File(wmLogoPath).exists()) emerald else textMuted)
-            textSize = 11.5f; setPadding(0, dp(4), 0, dp(6))
+        topWm.addView(TextView(this).apply {
+            text = "←"; setTextColor(textPri); textSize = 22f; setPadding(dp(8), dp(4), dp(16), dp(4))
+            setOnClickListener {
+                pageWm.visibility = View.GONE
+                pageMain.visibility = View.VISIBLE
+            }
+        })
+        topWm.addView(TextView(this).apply {
+            text = "Sesuaikan Watermark"; setTextColor(textPri); textSize = 16.5f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        pageWm.addView(topWm)
+
+        val svWm = ScrollView(this).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+        val colWm = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(10), dp(16), dp(24)) }
+
+        // Tabs: Teks | Grafis
+        val wmTabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(12)) }
+        var tvWmTabTeks: TextView? = null; var tvWmTabGraf: TextView? = null
+        var lnWmTeks: View? = null; var lnWmGraf: View? = null
+        val wmTeksBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val wmGrafBox = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; background = roundBg(Color.parseColor("#0D0D12"), 8f, Color.parseColor("#484A56"), 1); setPadding(dp(14), dp(10), dp(12), dp(10)) }
+        val tvWmFileBox = TextView(this).apply {
+            text = if (wmLogoPath.isNotBlank() && java.io.File(wmLogoPath).exists()) "AS_LOGO.PNG" else "Pilih file logo PNG / JPG..."
+            setTextColor(textPri); textSize = 13.5f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        wmGrafBox.addView(tvWmFileBox)
+        wmGrafBox.addView(TextView(this).apply { text = "🖼+"; setTextColor(Color.WHITE); textSize = 20f; setPadding(dp(10), 0, dp(4), 0) })
+        wmGrafBox.setOnClickListener { pickWatermarkLogo.launch("image/*") }
+
+        val wmPrevView = WatermarkPreviewView(this).apply {
+            photoBitmap = edEditPreview ?: edOrigPreview
+            logoBitmap = if (wmLogoPath.isNotBlank() && java.io.File(wmLogoPath).exists()) BitmapFactory.decodeFile(wmLogoPath) else null
+            isGraphicMode = wmIsGraphic
+            wmText = etWmExport.text.toString()
+            anchorIdx = wmAnchor
+            sizePct = wmLogoScale
+            opacityPct = wmLogoAlpha
+            offsetH = wmOffH
+            offsetV = wmOffV
+            rotationDeg = wmRot
+            onAnchorPicked = { wmAnchor = it }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(240)).apply { topMargin = dp(10); bottomMargin = dp(8) }
         }
         onWatermarkFilePicked = { path ->
             wmLogoPath = path
-            tvWmFileInfo.text = "Logo foto aktif: as_media_watermark_logo.png"
-            tvWmFileInfo.setTextColor(emerald)
+            wmIsGraphic = true
+            tvWmFileBox.text = "AS_LOGO.PNG"
+            wmPrevView.logoBitmap = BitmapFactory.decodeFile(path)
+            wmPrevView.isGraphicMode = true
         }
-        val wmFileRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(6)) }
-        wmFileRow.addView(makeBtn("PILIH FILE LOGO (PNG/JPG)", true) { pickWatermarkLogo.launch("image/*") }, LinearLayout.LayoutParams(0, dp(38), 1.6f).apply { rightMargin = dp(6) })
-        wmFileRow.addView(makeSmallBtn("HAPUS LOGO") {
-            wmLogoPath = ""
-            prefs.edit().remove("exp_wm_logo_path").apply()
-            tvWmFileInfo.text = "Belum ada file logo foto watermark"
-            tvWmFileInfo.setTextColor(textMuted)
-            toast("Logo watermark dihapus.")
-        }, LinearLayout.LayoutParams(0, dp(38), 0.9f))
-        val slWmSize = LightroomSliderView(this).apply {
-            label = "Ukuran Logo (%)"; minVal = 10; maxVal = 45; defaultVal = 22; value = wmLogoScale
-            onValueChanged = { wmLogoScale = it }
-        }
-        val slWmAlpha = LightroomSliderView(this).apply {
-            label = "Opasitas Logo (%)"; minVal = 20; maxVal = 100; defaultVal = 85; value = wmLogoAlpha
-            onValueChanged = { wmLogoAlpha = it }
-        }
-        wmPanel.addView(etWmExport); wmPanel.addView(tvWmFileInfo); wmPanel.addView(wmFileRow)
-        wmPanel.addView(slWmSize); wmPanel.addView(slWmAlpha)
-        col1.addView(makeLrSwitchRow("Sertakan Watermark", incWm) { on ->
-            incWm = on
-            wmPanel.visibility = if (on) View.VISIBLE else View.GONE
+        wmTeksBox.addView(etWmExport)
+        etWmExport.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) { wmPrevView.wmText = s?.toString() ?: "" }
+            override fun afterTextChanged(s: android.text.Editable?) {}
         })
-        col1.addView(wmPanel)
+
+        fun setWmModeTab(graphic: Boolean) {
+            wmIsGraphic = graphic
+            wmTeksBox.visibility = if (graphic) View.GONE else View.VISIBLE
+            wmGrafBox.visibility = if (graphic) View.VISIBLE else View.GONE
+            tvWmTabTeks?.setTextColor(if (!graphic) Color.WHITE else textMuted)
+            tvWmTabGraf?.setTextColor(if (graphic) Color.WHITE else textMuted)
+            lnWmTeks?.visibility = if (!graphic) View.VISIBLE else View.INVISIBLE
+            lnWmGraf?.visibility = if (graphic) View.VISIBLE else View.INVISIBLE
+            wmPrevView.isGraphicMode = graphic
+        }
+        fun makeWmTab(lbl: String, isG: Boolean): LinearLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(18), dp(4), dp(18), dp(2))
+            val tv = TextView(this@MainActivity).apply { text = lbl; textSize = 14f }
+            val ln = View(this@MainActivity).apply { setBackgroundColor(Color.WHITE); layoutParams = LinearLayout.LayoutParams(dp(34), dp(2)).apply { topMargin = dp(6) } }
+            if (isG) { tvWmTabGraf = tv; lnWmGraf = ln } else { tvWmTabTeks = tv; lnWmTeks = ln }
+            addView(tv); addView(ln)
+            setOnClickListener { setWmModeTab(isG) }
+        }
+        wmTabRow.addView(makeWmTab("Teks", false))
+        wmTabRow.addView(makeWmTab("Grafis", true))
+        colWm.addView(wmTabRow)
+        colWm.addView(wmTeksBox)
+        colWm.addView(wmGrafBox)
+        colWm.addView(wmPrevView)
+        setWmModeTab(wmIsGraphic)
+
+        // Centered Rotate button ↻ just like Lightroom 104647
+        val rotBtn = TextView(this).apply {
+            text = "↻"; setTextColor(Color.WHITE); textSize = 24f; gravity = Gravity.CENTER
+            setPadding(dp(14), dp(4), dp(14), dp(8))
+            setOnClickListener { wmRot = (wmRot + 90) % 360; wmPrevView.rotationDeg = wmRot }
+        }
+        colWm.addView(rotBtn)
+
+        colWm.addView(LightroomSliderView(this).apply {
+            label = "Ukuran"; minVal = 5; maxVal = 60; defaultVal = 15; value = wmLogoScale
+            onValueChanged = { wmLogoScale = it; wmPrevView.sizePct = it }
+        })
+        colWm.addView(LightroomSliderView(this).apply {
+            label = "Keburaman"; minVal = 10; maxVal = 100; defaultVal = 80; value = wmLogoAlpha
+            onValueChanged = { wmLogoAlpha = it; wmPrevView.opacityPct = it }
+        })
+        colWm.addView(LightroomSliderView(this).apply {
+            label = "Offset Horizontal"; minVal = 0; maxVal = 100; defaultVal = 3; value = wmOffH
+            onValueChanged = { wmOffH = it; wmPrevView.offsetH = it }
+        })
+        colWm.addView(LightroomSliderView(this).apply {
+            label = "Offset Vertikal"; minVal = 0; maxVal = 100; defaultVal = 3; value = wmOffV
+            onValueChanged = { wmOffV = it; wmPrevView.offsetV = it }
+        })
+        svWm.addView(colWm)
+        pageWm.addView(svWm)
         col1.addView(makeLrDivider())
         col1.addView(makeLrSwitchRow("Sertakan Tepi", incBorder) { incBorder = it })
         col1.addView(makeLrDivider())
@@ -3082,31 +3772,64 @@ class MainActivity : AppCompatActivity() {
                 .putInt("exp_name", nameIdx).putString("exp_prefix", customPrefix)
                 .putInt("exp_sharp", sharpIdx).putInt("exp_cs", colorSpaceIdx)
                 .putString("last_wm_text", etWmExport.text.toString().trim())
+                .putBoolean("exp_wm_is_graphic", wmIsGraphic)
                 .putInt("exp_wm_logo_scale", wmLogoScale)
                 .putInt("exp_wm_logo_alpha", wmLogoAlpha)
+                .putInt("exp_wm_anchor", wmAnchor)
+                .putInt("exp_wm_off_h", wmOffH)
+                .putInt("exp_wm_off_v", wmOffV)
+                .putInt("exp_wm_rot", wmRot)
                 .apply()
             dlg.dismiss()
-            saveEditedWithOptions(
-                uri = uri,
-                fmtIdx = fmtIdx,
-                maxDim = dimValues[dimIdx],
-                quality = qualValues[qualIdx],
-                wmText = if (incWm && wmLogoPath.isBlank()) wmTxt else "",
-                wmLogoPath = if (incWm) wmLogoPath else "",
-                wmLogoScale = wmLogoScale,
-                wmLogoAlpha = wmLogoAlpha,
-                addBorder = incBorder,
-                includeMeta = incMeta,
-                includeCam = incCamInfo,
-                includeLoc = incLocInfo,
-                nameIdx = nameIdx,
-                customPrefix = customPrefix,
-                outputSharpIdx = sharpIdx
-            )
+            if (targets.size > 1) {
+                toast("Mengekspor ${targets.size} foto terpilih (${qualValues[qualIdx]}%)...")
+                for ((bIdx, tUri) in targets.withIndex()) {
+                    val pForItem = edPhotoParams[tUri] ?: EditParams()
+                    saveEditedWithOptions(
+                        uri = tUri,
+                        fmtIdx = fmtIdx,
+                        maxDim = dimValues[dimIdx],
+                        quality = qualValues[qualIdx],
+                        wmText = if (incWm && !wmIsGraphic) wmTxt else "",
+                        wmLogoPath = if (incWm && wmIsGraphic) wmLogoPath else "",
+                        wmLogoScale = wmLogoScale,
+                        wmLogoAlpha = wmLogoAlpha,
+                        addBorder = incBorder,
+                        includeMeta = incMeta,
+                        includeCam = incCamInfo,
+                        includeLoc = incLocInfo,
+                        nameIdx = nameIdx,
+                        customPrefix = "${customPrefix}_${bIdx + 1}",
+                        outputSharpIdx = sharpIdx,
+                        overrideParams = pForItem,
+                        quietToast = (bIdx < targets.lastIndex)
+                    )
+                }
+                exitEdMultiSelect()
+            } else {
+                saveEditedWithOptions(
+                    uri = uri,
+                    fmtIdx = fmtIdx,
+                    maxDim = dimValues[dimIdx],
+                    quality = qualValues[qualIdx],
+                    wmText = if (incWm && !wmIsGraphic) wmTxt else "",
+                    wmLogoPath = if (incWm && wmIsGraphic) wmLogoPath else "",
+                    wmLogoScale = wmLogoScale,
+                    wmLogoAlpha = wmLogoAlpha,
+                    addBorder = incBorder,
+                    includeMeta = incMeta,
+                    includeCam = incCamInfo,
+                    includeLoc = incLocInfo,
+                    nameIdx = nameIdx,
+                    customPrefix = customPrefix,
+                    outputSharpIdx = sharpIdx
+                )
+            }
         }
 
         root.addView(pageMain)
         root.addView(pageMore)
+        root.addView(pageWm)
         dlg.setContentView(root)
         dlg.show()
     }
@@ -3126,7 +3849,9 @@ class MainActivity : AppCompatActivity() {
         includeLoc: Boolean,
         nameIdx: Int,
         customPrefix: String,
-        outputSharpIdx: Int
+        outputSharpIdx: Int,
+        overrideParams: EditParams? = null,
+        quietToast: Boolean = false
     ) {
         val ext = when (fmtIdx) { 1 -> "png"; 2 -> "webp"; else -> "jpg" }
         val mime = when (fmtIdx) { 1 -> "image/png"; 2 -> "image/webp"; else -> "image/jpeg" }
@@ -3141,17 +3866,27 @@ class MainActivity : AppCompatActivity() {
             1 -> "AS_Media_$ts"
             else -> "${customPrefix.replace(Regex("[^a-zA-Z0-9_-]"), "_")}_$ts"
         }
-        toast("Mengekspor $baseName.$ext (${quality}%)...")
+        if (!quietToast) toast("Mengekspor $baseName.$ext (${quality}%)...")
         uiScope.launch {
             val ok = withContext(Dispatchers.IO) {
                 try {
                     val full = decodeScaled(uri, maxDim) ?: return@withContext false
-                    val pCopy = edParams.deepCopy()
-                    pCopy.watermarkText = wmText
+                    val pCopy = (overrideParams ?: edParams).deepCopy()
+                    pCopy.watermarkText = ""
                     val sharpBoost = when (outputSharpIdx) { 1 -> 12; 2 -> 24; 3 -> 38; else -> 0 }
                     pCopy.sharpness = (pCopy.sharpness + sharpBoost).coerceAtMost(100)
                     var outBmp = PhotoEngine.applyEdits(full, pCopy)
                     full.recycle()
+
+                    val wmAnchorNow = prefs.getInt("exp_wm_anchor", 7)
+                    val wmOffHNow = prefs.getInt("exp_wm_off_h", 3)
+                    val wmOffVNow = prefs.getInt("exp_wm_off_v", 3)
+                    val wmRotNow = prefs.getInt("exp_wm_rot", 0)
+                    val aCol = wmAnchorNow % 3
+                    val aRow = wmAnchorNow / 3
+                    val padH = outBmp.width * (0.015f + wmOffHNow * 0.0045f)
+                    val padV = outBmp.height * (0.015f + wmOffVNow * 0.0045f)
+                    val alphaVal = (wmLogoAlpha * 255 / 100).coerceIn(20, 255)
 
                     if (wmLogoPath.isNotBlank() && java.io.File(wmLogoPath).exists()) {
                         try {
@@ -3160,15 +3895,49 @@ class MainActivity : AppCompatActivity() {
                                 val targetW = max(48, (outBmp.width * (wmLogoScale / 100f)).roundToInt())
                                 val targetH = max(24, (logo.height * (targetW.toFloat() / logo.width)).roundToInt())
                                 val scaledLogo = Bitmap.createScaledBitmap(logo, targetW, targetH, true)
-                                val pad = max(20, (min(outBmp.width, outBmp.height) * 0.03f).roundToInt())
-                                val c = Canvas(outBmp)
-                                val pt = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG).apply {
-                                    alpha = (wmLogoAlpha * 255 / 100).coerceIn(20, 255)
+                                val cx = when (aCol) {
+                                    0 -> padH + targetW * 0.5f
+                                    2 -> outBmp.width - padH - targetW * 0.5f
+                                    else -> outBmp.width * 0.5f + (wmOffHNow - 3) * outBmp.width * 0.003f
                                 }
-                                c.drawBitmap(scaledLogo, (outBmp.width - targetW - pad).toFloat(), (outBmp.height - targetH - pad).toFloat(), pt)
+                                val cy = when (aRow) {
+                                    0 -> padV + targetH * 0.5f
+                                    2 -> outBmp.height - padV - targetH * 0.5f
+                                    else -> outBmp.height * 0.5f + (wmOffVNow - 3) * outBmp.height * 0.003f
+                                }
+                                val c = Canvas(outBmp)
+                                val pt = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG).apply { alpha = alphaVal }
+                                c.save()
+                                c.rotate(wmRotNow.toFloat(), cx, cy)
+                                c.drawBitmap(scaledLogo, cx - targetW * 0.5f, cy - targetH * 0.5f, pt)
+                                c.restore()
                                 scaledLogo.recycle(); logo.recycle()
                             }
                         } catch (_: Exception) {}
+                    } else if (wmText.isNotBlank()) {
+                        val c = Canvas(outBmp)
+                        val txtSize = (outBmp.width * (wmLogoScale / 260f)).coerceIn(22f, outBmp.width * 0.14f)
+                        val pt = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                            color = Color.argb(alphaVal, 255, 255, 255)
+                            textSize = txtSize
+                            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                            setShadowLayer(6f, 2f, 2f, Color.argb((alphaVal * 0.7f).toInt(), 0, 0, 0))
+                        }
+                        val tw = pt.measureText(wmText)
+                        val cx = when (aCol) {
+                            0 -> padH + tw * 0.5f
+                            2 -> outBmp.width - padH - tw * 0.5f
+                            else -> outBmp.width * 0.5f + (wmOffHNow - 3) * outBmp.width * 0.003f
+                        }
+                        val cy = when (aRow) {
+                            0 -> padV + txtSize * 0.5f
+                            2 -> outBmp.height - padV - txtSize * 0.5f
+                            else -> outBmp.height * 0.5f + (wmOffVNow - 3) * outBmp.height * 0.003f
+                        }
+                        c.save()
+                        c.rotate(wmRotNow.toFloat(), cx, cy)
+                        c.drawText(wmText, cx - tw * 0.5f, cy + txtSize * 0.35f, pt)
+                        c.restore()
                     }
 
                     if (addBorder) {

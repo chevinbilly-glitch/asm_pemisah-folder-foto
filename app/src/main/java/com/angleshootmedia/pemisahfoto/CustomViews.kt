@@ -272,6 +272,7 @@ class ColorWheelView(context: Context) : View(context) {
 class ZoomImageView(context: Context) : ImageView(context) {
     var onHoldCompareChanged: ((Boolean) -> Unit)? = null
     var onSingleTap: (() -> Unit)? = null
+    var onSwipeHorizontal: ((Int) -> Unit)? = null
 
     private val drawMatrix = Matrix()
     private val matVals = FloatArray(9)
@@ -494,6 +495,15 @@ class ZoomImageView(context: Context) : ImageView(context) {
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val wasHolding = isHoldingCompare
+                if (event.actionMasked == MotionEvent.ACTION_UP && !wasHolding && !scaleDetector.isInProgress && currentZoom() <= 1.05f) {
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    val minSwipe = 64f * resources.displayMetrics.density
+                    if (kotlin.math.abs(dx) > minSwipe && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.35f) {
+                        onSwipeHorizontal?.invoke(if (dx < 0f) 1 else -1)
+                    }
+                }
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 isDragging = false
                 cancelHoldCompare()
@@ -1049,5 +1059,179 @@ class LightroomSliderView(context: Context) : View(context) {
             }
         }
         return super.onTouchEvent(event)
+    }
+}
+
+
+class WatermarkPreviewView(context: Context) : View(context) {
+    private val d = resources.displayMetrics.density
+    var photoBitmap: Bitmap? = null
+        set(value) { field = value; invalidate() }
+    var logoBitmap: Bitmap? = null
+        set(value) { field = value; invalidate() }
+    var isGraphicMode: Boolean = false
+        set(value) { field = value; invalidate() }
+    var wmText: String = "© Angle Shoot Media"
+        set(value) { field = value; invalidate() }
+    var anchorIdx: Int = 7 // 0..8 (3x3 grid; 7 = bottom-center like Lightroom)
+        set(value) { field = value.coerceIn(0, 8); invalidate() }
+    var sizePct: Int = 15 // 5..60
+        set(value) { field = value.coerceIn(5, 60); invalidate() }
+    var opacityPct: Int = 80 // 10..100
+        set(value) { field = value.coerceIn(10, 100); invalidate() }
+    var offsetH: Int = 3 // 0..100
+        set(value) { field = value.coerceIn(0, 100); invalidate() }
+    var offsetV: Int = 3 // 0..100
+        set(value) { field = value.coerceIn(0, 100); invalidate() }
+    var rotationDeg: Int = 0 // 0, 90, 180, 270
+        set(value) { field = ((value % 360) + 360) % 360; invalidate() }
+    var onAnchorPicked: ((Int) -> Unit)? = null
+
+    private val pImg = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val pDotBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(145, 220, 224, 232); style = Paint.Style.FILL }
+    private val pDotActive = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.FILL }
+    private val pDotRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(220, 40, 42, 50); style = Paint.Style.STROKE; strokeWidth = 1.6f * d }
+    private val pDotActiveRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2589FF"); style = Paint.Style.STROKE; strokeWidth = 2.4f * d }
+    private val pText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+
+    private fun photoRect(): RectF {
+        val vw = width.toFloat(); val vh = height.toFloat()
+        val bmp = photoBitmap ?: return RectF(vw * 0.15f, 8f * d, vw * 0.85f, vh - 8f * d)
+        val s = min(vw / bmp.width.coerceAtLeast(1), vh / bmp.height.coerceAtLeast(1))
+        val dw = bmp.width * s; val dh = bmp.height * s
+        val l = (vw - dw) * 0.5f; val t = (vh - dh) * 0.5f
+        return RectF(l, t, l + dw, t + dh)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawColor(Color.parseColor("#08080C"))
+        val pr = photoRect()
+        photoBitmap?.let { bmp ->
+            canvas.drawBitmap(bmp, null, pr, pImg)
+        }
+
+        // Draw live watermark at exact anchor + offset + size + opacity + rotation
+        val alphaInt = ((opacityPct / 100f) * 255f).toInt().coerceIn(20, 255)
+        val col = anchorIdx % 3
+        val row = anchorIdx / 3
+        val padH = pr.width() * (0.015f + offsetH * 0.0045f)
+        val padV = pr.height() * (0.015f + offsetV * 0.0045f)
+
+        if (isGraphicMode && logoBitmap != null) {
+            val lb = logoBitmap!!
+            val targetW = (pr.width() * (sizePct / 100f)).coerceAtLeast(16f)
+            val aspect = lb.height.toFloat() / lb.width.coerceAtLeast(1)
+            val targetH = targetW * aspect
+            val cx = when (col) {
+                0 -> pr.left + padH + targetW * 0.5f
+                2 -> pr.right - padH - targetW * 0.5f
+                else -> pr.centerX() + (offsetH - 3) * pr.width() * 0.003f
+            }
+            val cy = when (row) {
+                0 -> pr.top + padV + targetH * 0.5f
+                2 -> pr.bottom - padV - targetH * 0.5f
+                else -> pr.centerY() + (offsetV - 3) * pr.height() * 0.003f
+            }
+            val lp = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { alpha = alphaInt }
+            canvas.save()
+            canvas.rotate(rotationDeg.toFloat(), cx, cy)
+            canvas.drawBitmap(lb, null, RectF(cx - targetW * 0.5f, cy - targetH * 0.5f, cx + targetW * 0.5f, cy + targetH * 0.5f), lp)
+            canvas.restore()
+        } else if (wmText.isNotBlank()) {
+            pText.textSize = (pr.width() * (sizePct / 260f)).coerceIn(9f * d, 42f * d)
+            pText.color = Color.argb(alphaInt, 255, 255, 255)
+            pText.setShadowLayer(4f, 1.5f, 1.5f, Color.argb((alphaInt * 0.7f).toInt(), 0, 0, 0))
+            val tw = pText.measureText(wmText)
+            val th = pText.textSize
+            val cx = when (col) {
+                0 -> pr.left + padH + tw * 0.5f
+                2 -> pr.right - padH - tw * 0.5f
+                else -> pr.centerX() + (offsetH - 3) * pr.width() * 0.003f
+            }
+            val cy = when (row) {
+                0 -> pr.top + padV + th * 0.5f
+                2 -> pr.bottom - padV - th * 0.5f
+                else -> pr.centerY() + (offsetV - 3) * pr.height() * 0.003f
+            }
+            canvas.save()
+            canvas.rotate(rotationDeg.toFloat(), cx, cy)
+            canvas.drawText(wmText, cx - tw * 0.5f, cy + th * 0.35f, pText)
+            canvas.restore()
+        }
+
+        // Draw 9 Lightroom anchor dots on top of photo
+        val mx = pr.width() * 0.10f
+        val my = pr.height() * 0.08f
+        val xs = floatArrayOf(pr.left + mx, pr.centerX(), pr.right - mx)
+        val ys = floatArrayOf(pr.top + my, pr.centerY(), pr.bottom - my)
+        for (r in 0..2) {
+            for (c in 0..2) {
+                val idx = r * 3 + c
+                val active = (idx == anchorIdx)
+                val rad = if (active) 7.5f * d else 6.2f * d
+                canvas.drawCircle(xs[c], ys[r], rad, if (active) pDotActive else pDotBg)
+                canvas.drawCircle(xs[c], ys[r], rad, if (active) pDotActiveRing else pDotRing)
+            }
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_UP) {
+            val pr = photoRect()
+            val mx = pr.width() * 0.10f
+            val my = pr.height() * 0.08f
+            val xs = floatArrayOf(pr.left + mx, pr.centerX(), pr.right - mx)
+            val ys = floatArrayOf(pr.top + my, pr.centerY(), pr.bottom - my)
+            var bestIdx = anchorIdx; var bestDist = Float.MAX_VALUE
+            for (r in 0..2) {
+                for (c in 0..2) {
+                    val dist = hypot(event.x - xs[c], event.y - ys[r])
+                    if (dist < bestDist) { bestDist = dist; bestIdx = r * 3 + c }
+                }
+            }
+            if (bestDist < 54f * d && bestIdx != anchorIdx) {
+                anchorIdx = bestIdx
+                onAnchorPicked?.invoke(bestIdx)
+            }
+            return true
+        }
+        return super.onTouchEvent(event)
+    }
+}
+
+class CollageThumbView(context: Context, private val slots: List<RectF>, var selected: Boolean = false) : View(context) {
+    private val d = resources.displayMetrics.density
+    private val pBg = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val pCell = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val pBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.6f * d }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat(); val h = height.toFloat()
+        val pad = 4f * d
+        pBg.color = if (selected) Color.parseColor("#2A2312") else Color.parseColor("#181922")
+        canvas.drawRoundRect(RectF(1f, 1f, w - 1f, h - 1f), 8f * d, 8f * d, pBg)
+        pBorder.color = if (selected) Color.parseColor("#D4A72C") else Color.parseColor("#353846")
+        canvas.drawRoundRect(RectF(1.5f, 1.5f, w - 1.5f, h - 1.5f), 8f * d, 8f * d, pBorder)
+
+        val iw = (w - pad * 2f).coerceAtLeast(4f)
+        val ih = (h - pad * 2f).coerceAtLeast(4f)
+        pCell.color = if (selected) Color.parseColor("#D4A72C") else Color.parseColor("#6B7082")
+        val gap = 1.4f * d
+        for (s in slots) {
+            val r = RectF(
+                pad + s.left * iw + gap,
+                pad + s.top * ih + gap,
+                pad + s.right * iw - gap,
+                pad + s.bottom * ih - gap
+            )
+            if (r.width() > 1f && r.height() > 1f) {
+                canvas.drawRoundRect(r, 2f * d, 2f * d, pCell)
+            }
+        }
     }
 }
